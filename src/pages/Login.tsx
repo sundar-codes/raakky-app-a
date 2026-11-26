@@ -1,35 +1,60 @@
 import React, { useState } from 'react';
-import { useNavigate, Navigate } from 'react-router-dom';
-import { Lock, Store, Languages, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Navigate, useNavigate } from 'react-router-dom';
+import { motion } from 'framer-motion';
+import { AlertCircle, ArrowRight, Eye, EyeOff, Languages, Lock, Smartphone, User, WifiOff } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useConnection } from '../contexts/ConnectionContext';
 import { api } from '../services/api';
-import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { BrandLogo } from '../components/common/BrandLogo';
+import { ConnectionBadge } from '../components/common/ConnectionBadge';
 
 export const Login: React.FC = () => {
   const navigate = useNavigate();
-  const { isAuthenticated, login } = useAuth();
+  const { isAuthenticated, deviceId, deviceLabel: savedDeviceLabel, login } = useAuth();
   const { language, setLanguage, t } = useLanguage();
+  const { isOffline } = useConnection();
 
-  const [password, setPassword] = useState('raakky2026');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [deviceLabel, setDeviceLabel] = useState(savedDeviceLabel || '');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   if (isAuthenticated) {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/orders" replace />;
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
+    const cleanUser = username.trim();
+    if (!cleanUser || !password) {
+      setError('Please enter the shop username and password.');
+      return;
+    }
+
     setError(null);
     setIsSubmitting(true);
 
     try {
-      const res = await api.login({ username: 'shop_manager', password });
-      login(res.token, res.user);
-      navigate('/');
+      const res = await api.login({
+        username: cleanUser,
+        password,
+        deviceId,
+        deviceLabel: deviceLabel.trim() || undefined,
+      });
+
+      login(res.token, res.user, {
+        sessionId: res.sessionId,
+        deviceLabel: res.deviceLabel ?? deviceLabel.trim(),
+      });
+      navigate('/orders', { replace: true });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Invalid password. Please enter the shop password.';
+      const msg =
+        err instanceof Error ? err.message : 'Unable to sign in. Check credentials and connection.';
       setError(msg);
     } finally {
       setIsSubmitting(false);
@@ -37,84 +62,129 @@ export const Login: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-neutral-950 flex flex-col justify-center items-center p-4 relative selection:bg-raakky-red selection:text-white">
-      {/* Background Subtle Ambient Glow */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 w-96 h-96 bg-raakky-red/10 rounded-full blur-3xl pointer-events-none" />
+    <div className="min-h-screen bg-surface-bg flex flex-col justify-between p-4 sm:p-6">
+      {/* Top Bar */}
+      <div className="max-w-md w-full mx-auto flex items-center justify-between">
+        <ConnectionBadge compact variant="surface" />
 
-      {/* Language Switcher Top Right */}
-      <div className="absolute top-4 right-4">
         <button
+          type="button"
           onClick={() => setLanguage(language === 'en' ? 'ta' : 'en')}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 text-neutral-300 text-xs font-semibold hover:text-white transition"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface-card border border-line text-xs font-semibold text-ink-primary hover:border-line-strong transition shadow-2xs"
         >
-          <Languages className="w-4 h-4 text-raakky-yellow" />
+          <Languages className="w-4 h-4 text-raakky-red" />
           <span>{language === 'en' ? 'தமிழ்' : 'English'}</span>
         </button>
       </div>
 
-      <div className="max-w-md w-full bg-neutral-900/90 border border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-2xl relative z-10 backdrop-blur-md">
-        {/* Raakky Brand Header */}
+      {/* Main Centered Auth Card */}
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2 }}
+        className="max-w-md w-full mx-auto my-6 bg-surface-card border border-line rounded-3xl p-6 sm:p-8 shadow-elevated"
+      >
         <div className="flex flex-col items-center text-center mb-6">
-          <div className="p-3 bg-neutral-800/80 rounded-xl border border-neutral-700/60 shadow-inner mb-3">
-            <img src="/logo.svg" alt="Raakky Logo" className="w-12 h-12 drop-shadow-md" />
-          </div>
-          <h1 className="font-heading font-black text-2xl sm:text-3xl tracking-wider uppercase text-white">
+          <BrandLogo size="xl" className="shadow-md mb-3.5" />
+          <h1 className="font-heading font-extrabold text-3xl uppercase tracking-wide text-ink-primary">
             {t.brandName}
           </h1>
-          <p className="text-xs font-semibold uppercase tracking-widest text-raakky-orange mt-0.5">
+          <p className="text-xs font-semibold uppercase tracking-widest text-raakky-red mt-0.5">
             {t.appTitle}
-          </p>
-          <p className="text-xs text-neutral-400 mt-2 max-w-xs font-sans">
-            Shop management portal for orders, pricing, and bills.
           </p>
         </div>
 
+        {isOffline && (
+          <div className="mb-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2">
+            <WifiOff className="w-4 h-4 flex-shrink-0" />
+            <span>Internet connection is required to sign in on this device.</span>
+          </div>
+        )}
+
         {error && (
-          <div className="mb-5 p-3 rounded-lg bg-red-950/60 border border-red-800/80 text-red-200 text-xs flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-raakky-red flex-shrink-0" />
+          <div className="mb-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800/70 text-red-900 dark:text-red-200 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-raakky-red flex-shrink-0" />
             <span>{error}</span>
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-neutral-300 mb-1.5">
-              Shop Access Password / PIN
+            <label className="block text-xs font-bold uppercase tracking-wider text-ink-secondary mb-1.5">
+              {t.sharedAccountUsername}
             </label>
             <div className="relative">
-              <Lock className="w-4 h-4 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <User className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
-                type="password"
+                type="text"
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="Enter shop username"
+                className="w-full min-h-[46px] bg-surface-bg border border-line-strong rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-raakky-red/25 focus:border-raakky-red transition"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-ink-secondary mb-1.5">
+              Password
+            </label>
+            <div className="relative">
+              <Lock className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter password..."
-                className="w-full bg-neutral-950 border border-neutral-800 rounded-lg pl-9 pr-3 py-2.5 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-raakky-red transition"
+                placeholder="Enter shop password"
+                className="w-full min-h-[46px] bg-surface-bg border border-line-strong rounded-xl pl-10 pr-11 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-raakky-red/25 focus:border-raakky-red transition"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-ink-muted hover:text-ink-primary"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-ink-secondary mb-1.5">
+              {t.deviceLabelTitle} <span className="font-normal text-ink-muted">(Optional)</span>
+            </label>
+            <div className="relative">
+              <Smartphone className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                maxLength={40}
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+                placeholder="e.g., Counter Tablet / Phone 1"
+                className="w-full min-h-[46px] bg-surface-bg border border-line-strong rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-raakky-red/25 focus:border-raakky-red transition"
               />
             </div>
-            <span className="text-[11px] text-neutral-500 mt-1 block">Default shop access password: <strong className="text-neutral-300 font-mono">raakky2026</strong></span>
           </div>
 
           <button
             type="submit"
-            disabled={isSubmitting}
-            className="w-full mt-2 bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-60 text-white font-bold py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition shadow-md active:scale-98"
+            disabled={isSubmitting || isOffline}
+            className="w-full min-h-[48px] mt-2 bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-50 text-white font-bold text-sm py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition shadow-sm active:scale-98"
           >
-            {isSubmitting ? (
-              <LoadingSpinner size="sm" />
-            ) : (
-              <>
-                <Store className="w-4 h-4" />
-                <span>Open Shop Management</span>
-                <ArrowRight className="w-4 h-4" />
-              </>
-            )}
+            <span>{isSubmitting ? 'Signing In...' : 'Sign In to Orders'}</span>
+            {!isSubmitting && <ArrowRight className="w-4 h-4" />}
           </button>
         </form>
-      </div>
+      </motion.div>
 
-      <div className="mt-6 text-[11px] text-neutral-500 font-mono">
-        The Raakky Chicken • Coimbatore • Press Colony
+      <div className="text-center text-xs text-ink-muted">
+        The Raakky Chicken · Press Colony, Coimbatore
       </div>
     </div>
   );

@@ -1,229 +1,169 @@
-// COMPREHENSIVE AUTOMATED VERIFICATION SUITE FOR APP A
-// Tests Authentication, Orders, Invoices, Products, Inventory, Payments, Reports & Localization
+// AUTOMATED VERIFICATION SUITE FOR RAAKKY APP A (UNIT, AUTH CRYPTO, UI & POLICY INVARIANTS)
 
 import assert from 'node:assert';
 import fs from 'node:fs';
+import {
+  hashPasswordPbkdf2,
+  verifyPasswordAgainstRecord,
+  signAdminJwt,
+  verifyAdminRequest,
+} from '../functions/_lib/authJwt.ts';
 
 console.log('====================================================');
-console.log('RUNNING RAAKKY APP A AUTOMATED TEST SUITE');
+console.log('RUNNING RAAKKY APP A UNIT & INVARIANT TEST SUITE');
 console.log('====================================================\n');
 
-let passedTests = 0;
-let failedTests = 0;
-
+const tests = [];
 function test(name, fn) {
-  try {
-    fn();
-    console.log(`[PASS] ${name}`);
-    passedTests++;
-  } catch (err) {
-    console.error(`[FAIL] ${name}`);
-    console.error(`       Error: ${err.message}`);
-    failedTests++;
-  }
+  tests.push({ name, fn });
 }
 
 // ----------------------------------------------------------------
-// 1. AUTHENTICATION & ROLE-BASED ACCESS CONTROL
+// 1. REAL CRYPTOGRAPHY, SHARED AUTH & JWT SESSION CLAIMS
 // ----------------------------------------------------------------
-console.log('--- Suite 1: Authentication & RBAC ---');
+test('PBKDF2 password hashing uses unique salt and verifies strictly', async () => {
+  const first = await hashPasswordPbkdf2('RaakkyShop#2026');
+  const second = await hashPasswordPbkdf2('RaakkyShop#2026');
 
-test('Owner credentials pass authentication and receive OWNER role', () => {
-  const staff = [
-    { username: 'owner', role: 'OWNER', isActive: true, passwordHash: 'raakky2026' },
-    { username: 'staff', role: 'STAFF', isActive: true, passwordHash: 'raakky2026' },
+  assert.ok(first.hash.startsWith('pbkdf2$'), 'Hash must use pbkdf2$ prefix');
+  assert.notStrictEqual(first.salt, second.salt, 'Each hash must generate a unique salt');
+  assert.notStrictEqual(first.hash, second.hash, 'Hashes with distinct salts must differ');
+
+  const validCheck = await verifyPasswordAgainstRecord('RaakkyShop#2026', first.hash, first.salt);
+  assert.strictEqual(validCheck.valid, true);
+  assert.strictEqual(validCheck.needsUpgrade, false);
+
+  const wrongCheck = await verifyPasswordAgainstRecord('wrong-pass', first.hash, first.salt);
+  assert.strictEqual(wrongCheck.valid, false);
+});
+
+test('Legacy 0005 SHA-256 record verifies valid credentials and requests PBKDF2 upgrade', async () => {
+  const migrationSql = fs.readFileSync('migrations/0005_shared_shop_auth_and_sessions.sql', 'utf8');
+  assert.ok(
+    migrationSql.includes('3a2f5abf0458e844b7b130f5d60073c8e6e50ff24d8e69a70e9616ffdd6ce16d'),
+    '0005 migration must contain hashed credential, not plaintext'
+  );
+  assert.ok(!migrationSql.includes("'raakky2026'"), '0005 migration must not contain plaintext password');
+
+  const check = await verifyPasswordAgainstRecord(
+    'raakky2026',
+    '3a2f5abf0458e844b7b130f5d60073c8e6e50ff24d8e69a70e9616ffdd6ce16d',
+    'rk_salt_2026_shared'
+  );
+  assert.strictEqual(check.valid, true);
+  assert.strictEqual(check.needsUpgrade, true);
+});
+
+test('JWT signs and verifies shared shop multi-device claims (sid, deviceId, deviceLabel)', async () => {
+  const env = { ENVIRONMENT: 'development' };
+  const token = await signAdminJwt(
+    {
+      id: 'stf_shop_shared',
+      username: 'raakky',
+      fullName: 'Raakky Shop Counter',
+      role: 'OWNER',
+      sid: 'sess_device_4',
+      deviceId: 'dev_4',
+      deviceLabel: 'Packing Station',
+    },
+    env
+  );
+
+  const req = new Request('https://raakky-app-a.pages.dev/api/admin/orders', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const claims = await verifyAdminRequest(req, env);
+
+  assert.strictEqual(claims.sub, 'stf_shop_shared');
+  assert.strictEqual(claims.username, 'raakky');
+  assert.strictEqual(claims.sid, 'sess_device_4');
+  assert.strictEqual(claims.deviceId, 'dev_4');
+  assert.strictEqual(claims.deviceLabel, 'Packing Station');
+});
+
+test('Production JWT verification fails closed when JWT_SECRET is missing', async () => {
+  const token = await signAdminJwt(
+    {
+      id: 'stf_shop_shared',
+      username: 'raakky',
+      fullName: 'Raakky Shop Counter',
+      role: 'OWNER',
+    },
+    { ENVIRONMENT: 'development' }
+  );
+  const req = new Request('https://raakky-app-a.pages.dev/api/admin/orders', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  await assert.rejects(
+    verifyAdminRequest(req, { ENVIRONMENT: 'production' }),
+    (err) => err && err.code === 'SERVER_AUTH_MISCONFIGURED'
+  );
+});
+
+// ----------------------------------------------------------------
+// 2. SECURITY, NAVIGATION & OFFLINE SAFETY INVARIANTS
+// ----------------------------------------------------------------
+test('Login UI contains zero hardcoded passwords or default plaintext secrets', () => {
+  const loginSrc = fs.readFileSync('src/pages/Login.tsx', 'utf8');
+  assert.ok(!loginSrc.includes('raakky2026'), 'Hardcoded password must never appear in Login.tsx');
+  assert.ok(!loginSrc.includes('shop_manager'), 'Nonexistent shop_manager username must not be hardcoded');
+});
+
+test('Frontend API client contains zero mock order fallbacks', () => {
+  const apiSrc = fs.readFileSync('src/services/api.ts', 'utf8');
+  assert.ok(!apiSrc.includes('DEFAULT_ORDERS'), 'Fake mock DEFAULT_ORDERS fallback must not exist');
+  assert.ok(!apiSrc.includes('handleLocalFallback'), 'Silent fake-success fallback must not exist');
+  assert.ok(apiSrc.includes('ApiClientError'), 'Typed network/API error handling must exist');
+});
+
+test('App navigation exposes strictly 3 modules: Orders, History, Settings', () => {
+  const sidebarSrc = fs.readFileSync('src/components/layout/Sidebar.tsx', 'utf8');
+  const mobileNavSrc = fs.readFileSync('src/components/layout/MobileNav.tsx', 'utf8');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+
+  for (const src of [sidebarSrc, mobileNavSrc]) {
+    assert.ok(src.includes("to: '/orders'"), 'Orders route must be present');
+    assert.ok(src.includes("to: '/history'"), 'History route must be present');
+    assert.ok(src.includes("to: '/settings'"), 'Settings route must be present');
+    assert.ok(!src.includes("'/dashboard'"), 'Obsolete dashboard nav must not exist');
+    assert.ok(!src.includes("'/reports'"), 'Obsolete reports nav must not exist');
+    assert.ok(!src.includes("'/invoices'"), 'Separate invoices nav must not exist');
+    assert.ok(!src.includes("'/products'"), 'Separate products nav must not exist');
+  }
+
+  assert.ok(appSrc.includes('path="orders/:id"'), 'Dedicated OrderDetail route must exist');
+});
+
+test('PWA assets, brand badge images, and non-caching /api Service Worker rules exist', () => {
+  const requiredPublicFiles = [
+    'public/images/raakky-brand-badge.png',
+    'public/images/icon-192.png',
+    'public/images/icon-512.png',
+    'public/images/apple-touch-icon.png',
+    'public/manifest.webmanifest',
+    'public/sw.js',
   ];
-  const user = staff.find((s) => s.username === 'owner' && s.passwordHash === 'raakky2026');
-  assert.ok(user, 'User must exist');
-  assert.strictEqual(user.role, 'OWNER');
-});
-
-test('Unauthorized password fails authentication', () => {
-  const passwordInput = 'wrong_password';
-  const expectedPassword = 'raakky2026';
-  assert.notStrictEqual(passwordInput, expectedPassword, 'Incorrect password must be rejected');
-});
-
-test('Suspended staff account cannot authenticate', () => {
-  const staff = { username: 'old_staff', role: 'STAFF', isActive: false };
-  assert.strictEqual(staff.isActive, false, 'Inactive staff must be blocked');
-});
-
-test('Role permissions: STAFF cannot modify catalogue prices, OWNER can', () => {
-  function canEditCatalogue(role) {
-    return role === 'OWNER';
-  }
-  assert.strictEqual(canEditCatalogue('OWNER'), true);
-  assert.strictEqual(canEditCatalogue('STAFF'), false);
-  assert.strictEqual(canEditCatalogue('MANAGER'), false);
-});
-
-// ----------------------------------------------------------------
-// 2. INCOMING ORDERS & STATE MACHINE
-// ----------------------------------------------------------------
-console.log('\n--- Suite 2: Order Lifecycle & State Machine ---');
-
-test('Customer order initializes in PENDING status with unpaid payment', () => {
-  const order = {
-    orderNumber: 'RK-ORD-2026-0001',
-    status: 'PENDING',
-    paymentStatus: 'PENDING',
-    orderType: 'DELIVERY',
-    finalTotal: 340,
-  };
-  assert.strictEqual(order.status, 'PENDING');
-  assert.strictEqual(order.paymentStatus, 'PENDING');
-});
-
-test('Accepting order transitions status to ACCEPTED atomically', () => {
-  const order = { status: 'PENDING' };
-  assert.strictEqual(order.status, 'PENDING');
-  order.status = 'ACCEPTED';
-  order.acceptedAt = new Date().toISOString();
-  assert.strictEqual(order.status, 'ACCEPTED');
-  assert.ok(order.acceptedAt);
-});
-
-test('Duplicate acceptance protection: already accepted order cannot be accepted again', () => {
-  const order = { status: 'ACCEPTED' };
-  assert.throws(() => {
-    if (order.status !== 'PENDING') {
-      throw new Error(`Order cannot be accepted because current status is ${order.status}`);
-    }
-  }, /Order cannot be accepted because current status is ACCEPTED/);
-});
-
-test('Rejecting order requires non-empty reason and sets terminal REJECTED status', () => {
-  const order = { status: 'PENDING' };
-  const rejectionReason = 'Customer requested custom cut that is out of stock today';
-
-  assert.ok(rejectionReason && rejectionReason.trim().length > 0, 'Reason must be provided');
-  order.status = 'REJECTED';
-  order.rejectionReason = rejectionReason;
-
-  assert.strictEqual(order.status, 'REJECTED');
-  assert.strictEqual(order.rejectionReason, rejectionReason);
-});
-
-test('Invalid status transition is rejected by state machine', () => {
-  const validTransitions = {
-    ACCEPTED: ['PREPARING', 'CANCELLED'],
-    PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'CANCELLED'],
-    READY_FOR_PICKUP: ['COMPLETED', 'CANCELLED'],
-    OUT_FOR_DELIVERY: ['COMPLETED', 'CANCELLED'],
-  };
-
-  const currentStatus = 'ACCEPTED';
-  const invalidTarget = 'COMPLETED';
-  const allowed = validTransitions[currentStatus];
-
-  assert.strictEqual(allowed.includes(invalidTarget), false, 'Direct jump from ACCEPTED to COMPLETED must be forbidden');
-});
-
-// ----------------------------------------------------------------
-// 3. BILLS & INVOICING INVARIANTS
-// ----------------------------------------------------------------
-console.log('\n--- Suite 3: Invoicing Invariants ---');
-
-test('Invoice format follows RK-YYYY-XXXXXX sequential pattern', () => {
-  let seq = 42;
-  const seqStr = String(seq).padStart(6, '0');
-  const invoiceNumber = `RK-2026-${seqStr}`;
-  assert.strictEqual(invoiceNumber, 'RK-2026-000042');
-  assert.match(invoiceNumber, /^RK-2026-\d{6}$/);
-});
-
-test('Rejected orders never generate an invoice', () => {
-  const order = { status: 'REJECTED', id: 'ord_99' };
-  const invoices = [];
-
-  function processAcceptance(ord) {
-    if (ord.status === 'REJECTED') {
-      return; // No invoice generated
-    }
-    invoices.push({ orderId: ord.id });
+  for (const file of requiredPublicFiles) {
+    assert.ok(fs.existsSync(file), `Required brand/PWA file missing: ${file}`);
   }
 
-  processAcceptance(order);
-  assert.strictEqual(invoices.length, 0, 'No invoice must be created for rejected order');
-});
+  const swSrc = fs.readFileSync('public/sw.js', 'utf8');
+  assert.ok(swSrc.includes("pathname.startsWith('/api')"), 'Service worker must explicitly bypass /api/*');
+  assert.ok(
+    !swSrc.includes("caches.match('/index.html') ||"),
+    'Service worker fallback must await Promise result before falling back to /'
+  );
 
-test('Invoice retains permanent price snapshot when product catalogue price changes', () => {
-  const historicalItem = {
-    productName: 'Chicken Curry Pieces',
-    weightLabel: '1 kg',
-    unitPrice: 250,
-    quantity: 2,
-    subtotal: 500,
-  };
-
-  const invoice = {
-    invoiceNumber: 'RK-2026-000014',
-    itemsSnapshot: [historicalItem],
-    finalTotal: 500,
-  };
-
-  // Catalogue price changed
-  const catalogueProduct = { unitPrice: 280 };
-
-  // Assert historical invoice is untouched
-  assert.strictEqual(invoice.itemsSnapshot[0].unitPrice, 250);
-  assert.strictEqual(invoice.finalTotal, 500);
-  assert.notStrictEqual(invoice.itemsSnapshot[0].unitPrice, catalogueProduct.unitPrice);
+  const manifest = JSON.parse(fs.readFileSync('public/manifest.webmanifest', 'utf8'));
+  assert.strictEqual(manifest.theme_color.toLowerCase(), '#d90429');
+  assert.strictEqual(manifest.start_url, '/');
 });
 
 // ----------------------------------------------------------------
-// 4. INVENTORY & STOCK MANAGEMENT
+// 3. BILINGUAL LOCALIZATION & BROILER CATALOGUE POLICIES
 // ----------------------------------------------------------------
-console.log('\n--- Suite 4: Inventory & Stock Management ---');
-
-test('Accepting order reserves required variant inventory atomically', () => {
-  const variant = { id: 'var_curry_1000', stockCount: 20, lowStockThreshold: 5 };
-  const orderedQty = 2;
-
-  assert.ok(variant.stockCount >= orderedQty, 'Must have sufficient stock');
-  variant.stockCount -= orderedQty;
-
-  assert.strictEqual(variant.stockCount, 18);
-});
-
-test('Low-stock threshold triggers warning flag', () => {
-  const variant = { stockCount: 4, lowStockThreshold: 5 };
-  const isLowStock = variant.stockCount <= variant.lowStockThreshold;
-  assert.strictEqual(isLowStock, true);
-});
-
-// ----------------------------------------------------------------
-// 5. PAYMENT MANAGEMENT & CASH AUDITING
-// ----------------------------------------------------------------
-console.log('\n--- Suite 5: Payment Management ---');
-
-test('COD orders begin unpaid; accepting order does NOT mark payment as paid', () => {
-  const order = { status: 'ACCEPTED', paymentStatus: 'PENDING' };
-  assert.strictEqual(order.paymentStatus, 'PENDING');
-  assert.notStrictEqual(order.paymentStatus, 'PAID');
-});
-
-test('Confirming cash collection marks payment PAID and records staff audit', () => {
-  const order = { paymentStatus: 'PENDING' };
-  const paymentAudit = {
-    amountCollected: 340,
-    paymentMethod: 'CASH_ON_DELIVERY',
-    collectedBy: 'Murugan (Staff)',
-    collectedAt: new Date().toISOString(),
-  };
-
-  order.paymentStatus = 'PAID';
-  assert.strictEqual(order.paymentStatus, 'PAID');
-  assert.strictEqual(paymentAudit.collectedBy, 'Murugan (Staff)');
-});
-
-// ----------------------------------------------------------------
-// 6. BILINGUAL LOCALIZATION & CATALOGUE POLICIES
-// ----------------------------------------------------------------
-console.log('\n--- Suite 6: Localization & Catalogue Policies ---');
-
-test('English and Tamil locale dictionaries exist and are non-empty files', () => {
+test('English and Tamil locale dictionaries exist with Raakky branding', () => {
   const enFile = fs.readFileSync('src/locales/en.ts', 'utf8');
   const taFile = fs.readFileSync('src/locales/ta.ts', 'utf8');
   assert.ok(enFile.length > 500, 'en.ts must contain complete dictionary');
@@ -231,22 +171,38 @@ test('English and Tamil locale dictionaries exist and are non-empty files', () =
   assert.ok(taFile.includes('தி ராக்கி சிக்கன்'), 'Tamil brand name must be present');
 });
 
-test('Only Broiler Chicken products are offered; no country chicken; no marinated cuts', () => {
-  const seedFile = fs.readFileSync('migrations/0002_seed_data.sql', 'utf8');
-  assert.ok(!seedFile.includes('country chicken'), 'Country chicken must not exist');
-  assert.ok(!seedFile.includes('marinated'), 'Marinated items must not exist');
-  assert.ok(seedFile.includes('Chicken 65 Fry Pieces'), 'Plain 65 fry pieces cut must exist');
+test('Canonical 0004 catalog offers strictly Broiler Chicken cuts (no country chicken, no marinated cuts)', () => {
+  const catalogSqlNoComments = fs
+    .readFileSync('migrations/0004_storefront_catalog_sync.sql', 'utf8')
+    .replace(/--.*$/gm, '')
+    .toLowerCase();
+  assert.ok(!catalogSqlNoComments.includes('country chicken'), 'Country chicken must not exist');
+  assert.ok(
+    !catalogSqlNoComments.replace(/not marinated/g, '').includes('marinated'),
+    'Marinated items must not exist'
+  );
+  assert.ok(catalogSqlNoComments.includes('chicken 65 fry pieces'), 'Plain Chicken 65 fry pieces cut must exist');
 });
 
-test('Skin selection default is false across all broiler products unless explicitly enabled', () => {
-  const defaultSkinSelection = false;
-  assert.strictEqual(defaultSkinSelection, false);
-});
+let passed = 0;
+let failed = 0;
+
+for (const t of tests) {
+  try {
+    await t.fn();
+    console.log(`[PASS] ${t.name}`);
+    passed++;
+  } catch (err) {
+    console.error(`[FAIL] ${t.name}`);
+    console.error(`       Error: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+    failed++;
+  }
+}
 
 console.log('\n====================================================');
-console.log(`TEST SUMMARY: ${passedTests} PASSED, ${failedTests} FAILED`);
+console.log(`UNIT TEST SUMMARY: ${passed} PASSED, ${failed} FAILED`);
 console.log('====================================================');
 
-if (failedTests > 0) {
+if (failed > 0) {
   process.exit(1);
 }

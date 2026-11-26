@@ -195,9 +195,16 @@ export interface OrderStatusTimelineEntry {
 export interface Order {
   id: string;
   orderNumber: string;
+  invoiceNumber?: string;
+  invoiceId?: string;
   customerId: string;
+  firebaseUid?: string;
   customerName: string;
   customerPhone: string;
+  customerEmail?: string;
+  emailVerified?: boolean;
+  phoneVerified?: boolean;
+  source?: string;
   orderType: OrderType;
   status: OrderStatus;
   rejectionReason?: string;
@@ -326,6 +333,25 @@ export interface InventoryLog {
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
+export type ConnectionState = 'online' | 'offline' | 'reconnecting';
+
+export interface DeviceSession {
+  id: string;
+  deviceId: string;
+  deviceLabel: string;
+  userAgent?: string;
+  isCurrent: boolean;
+  lastSeenAt: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  soundEnabled: boolean;
+  browserNotificationsEnabled: boolean;
+}
+
 export interface ToastNotification {
   id: string;
   type: ToastType;
@@ -334,6 +360,12 @@ export interface ToastNotification {
   messageEn?: string;
   messageTa?: string;
   duration?: number;
+  actionLabelEn?: string;
+  actionLabelTa?: string;
+  actionPath?: string;
+  secondaryLabelEn?: string;
+  secondaryLabelTa?: string;
+  secondaryPath?: string;
 }
 
 export interface ConfirmationDialogOptions {

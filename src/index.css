@@ -2,14 +2,156 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --rk-primary: #d90429;
+  --rk-primary-hover: #b80222;
+  --rk-primary-tint: rgba(217, 4, 41, 0.09);
+  --rk-accent: #ea580c;
+
+  --rk-bg: #f6f4f0;
+  --rk-surface: #ffffff;
+  --rk-surface-subtle: #f2efe9;
+  --rk-surface-elevated: #ffffff;
+  --rk-header: #141416;
+
+  --rk-border: #e5e0d8;
+  --rk-border-strong: #d1cac0;
+
+  --rk-text: #141416;
+  --rk-text-secondary: #52525b;
+  --rk-text-muted: #71717a;
+
+  /* Semantic Order States */
+  --rk-state-new-bg: #fffbeb;
+  --rk-state-new-border: #f59e0b;
+  --rk-state-new-text: #b45309;
+
+  --rk-state-accepted-bg: #eff6ff;
+  --rk-state-accepted-border: #bfdbfe;
+  --rk-state-accepted-text: #1d4ed8;
+
+  --rk-state-preparing-bg: #fff7ed;
+  --rk-state-preparing-border: #fed7aa;
+  --rk-state-preparing-text: #c2410c;
+
+  --rk-state-ready-bg: #f5f3ff;
+  --rk-state-ready-border: #ddd6fe;
+  --rk-state-ready-text: #6d28d9;
+
+  --rk-state-completed-bg: #ecfdf5;
+  --rk-state-completed-border: #a7f3d0;
+  --rk-state-completed-text: #15803d;
+
+  --rk-state-cancelled-bg: #fef2f2;
+  --rk-state-cancelled-border: #fecaca;
+  --rk-state-cancelled-text: #b91c1c;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --rk-primary: #e11d48;
+  --rk-primary-hover: #d90429;
+  --rk-primary-tint: rgba(225, 29, 72, 0.16);
+  --rk-accent: #f97316;
+
+  --rk-bg: #0b0b0d;
+  --rk-surface: #141417;
+  --rk-surface-subtle: #1c1c21;
+  --rk-surface-elevated: #1e1e24;
+  --rk-header: #111114;
+
+  --rk-border: #27272f;
+  --rk-border-strong: #373742;
+
+  --rk-text: #fafafa;
+  --rk-text-secondary: #d4d4d8;
+  --rk-text-muted: #a1a1aa;
+
+  --rk-state-new-bg: rgba(217, 119, 6, 0.14);
+  --rk-state-new-border: rgba(245, 158, 11, 0.45);
+  --rk-state-new-text: #fbbf24;
+
+  --rk-state-accepted-bg: rgba(37, 99, 235, 0.16);
+  --rk-state-accepted-border: rgba(96, 165, 250, 0.35);
+  --rk-state-accepted-text: #93c5fd;
+
+  --rk-state-preparing-bg: rgba(234, 88, 12, 0.16);
+  --rk-state-preparing-border: rgba(251, 146, 60, 0.35);
+  --rk-state-preparing-text: #fdba74;
+
+  --rk-state-ready-bg: rgba(124, 58, 237, 0.16);
+  --rk-state-ready-border: rgba(167, 139, 250, 0.35);
+  --rk-state-ready-text: #c4b5fd;
+
+  --rk-state-completed-bg: rgba(22, 163, 74, 0.16);
+  --rk-state-completed-border: rgba(74, 222, 128, 0.35);
+  --rk-state-completed-text: #86efac;
+
+  --rk-state-cancelled-bg: rgba(220, 38, 38, 0.16);
+  --rk-state-cancelled-border: rgba(248, 113, 113, 0.35);
+  --rk-state-cancelled-text: #fca5a5;
+}
+
 @layer base {
   html {
     -webkit-tap-highlight-color: transparent;
     font-family: 'DM Sans', 'Noto Sans Tamil', sans-serif;
+    background-color: var(--rk-bg);
+    color: var(--rk-text);
+  }
+
+  body {
+    background-color: var(--rk-bg);
+    color: var(--rk-text);
+    overflow-x: hidden;
   }
 
   h1, h2, h3, h4, .font-heading {
     font-family: 'Barlow Condensed', 'Noto Sans Tamil', sans-serif;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--rk-primary-tint), 0 0 0 3px var(--rk-primary);
+  }
+}
+
+[data-theme='dark'] .shadow-card {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme='dark'] .shadow-elevated {
+  box-shadow: 0 12px 32px -6px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.active\:scale-98:active {
+  transform: scale(0.98);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -20,7 +162,7 @@
     color: #000000 !important;
   }
 
-  header, aside, nav, footer, button, .print\\:hidden {
+  header, aside, nav, footer, button, .print\:hidden {
     display: none !important;
   }
 

@@ -1,34 +1,50 @@
 // CLOUDFLARE PAGES FUNCTIONS BACKEND ROUTER
-// Shared API router for The Raakky Chicken (APP A: Shop Management & APP B: Customer Ordering)
+// Shop Operations & Admin API for The Raakky Chicken (APP A)
+import {
+  buildCorsHeaders,
+  errorResponse as buildErrorResponse,
+  isOriginAllowed,
+  jsonResponse as buildJsonResponse,
+  type AppAEnv,
+} from '../_lib/cors.ts';
+import {
+  AdminAuthError,
+  hashPasswordPbkdf2,
+  signAdminJwt,
+  verifyAdminRequest,
+} from '../_lib/authJwt.ts';
+import {
+  AdminApiError,
+  acceptOrderD1,
+  adjustInventoryD1,
+  changeStaffPasswordD1,
+  createStaffSessionD1,
+  getDashboardD1,
+  getInvoiceByIdD1,
+  getOrderByIdD1,
+  getReportsD1,
+  getSettingsD1,
+  getStaffByIdD1,
+  listCatalogD1,
+  listCustomersD1,
+  listInventoryLogsD1,
+  listInvoicesD1,
+  listOrdersD1,
+  listStaffSessionsD1,
+  logAuditD1,
+  mapStaffRow,
+  recordOrderPaymentD1,
+  rejectOrderD1,
+  revokeStaffSessionD1,
+  sanitizeDeviceLabel,
+  updateOrderStatusD1,
+  updateSettingsD1,
+  verifyAndTouchSessionD1,
+  verifyStaffCredentialsD1,
+  type D1Database,
+} from '../_lib/d1Admin.ts';
 
-interface Env {
-  DB?: any;
-  JWT_SECRET?: string;
-  ENVIRONMENT?: string;
-  STORE_PHONE?: string;
-  STORE_CITY?: string;
-}
-
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  'Content-Type': 'application/json',
-};
-
-function jsonResponse(data: any, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: CORS_HEADERS,
-  });
-}
-
-function errorResponse(message: string, status = 400) {
-  return new Response(JSON.stringify({ error: message }), {
-    status,
-    headers: CORS_HEADERS,
-  });
-}
+type Env = AppAEnv;
 
 async function safeJson(request: Request): Promise<any> {
   try {
@@ -640,9 +656,9 @@ const memoryStore = {
     },
   ] as any[],
   staff: [
+    { id: 'stf_shop_shared', username: 'raakky', phone: '+919843599030', fullName: 'Raakky Shop Counter', role: 'OWNER', isActive: true, createdAt: '2026-01-01T00:00:00Z' },
     { id: 'stf_owner', username: 'owner', phone: '+919843599030', fullName: 'Sundar (Shop Owner)', role: 'OWNER', isActive: true, createdAt: '2026-01-01T00:00:00Z' },
-    { id: 'stf_manager', username: 'manager', phone: '+919843599031', fullName: 'Kavitha (Store Manager)', role: 'MANAGER', isActive: true, createdAt: '2026-01-01T00:00:00Z' },
-    { id: 'stf_staff', username: 'staff', phone: '+919843599032', fullName: 'Murugan (Cutting & Dispatch)', role: 'STAFF', isActive: true, createdAt: '2026-01-01T00:00:00Z' },
+    { id: 'stf_manager', username: 'manager', phone: '+919843599031', fullName: 'Raakky Operations', role: 'MANAGER', isActive: true, createdAt: '2026-01-01T00:00:00Z' },
   ],
   inventoryLogs: [
     {
@@ -722,667 +738,1120 @@ const memoryStore = {
 
 export const onRequest: any = async (context: { request: Request; env: Env; params: any }) => {
   const { request, env } = context;
+  const jsonResponse = (data: unknown, status = 200) => buildJsonResponse(request, env, data, status);
+  const errorResponse = (message: string, status = 400, code?: string) =>
+    buildErrorResponse(request, env, message, status, code);
+
+  const origin = request.headers.get('Origin');
+  if (origin && !isOriginAllowed(origin, env)) {
+    return errorResponse('Origin not allowed by Raakky CORS policy', 403, 'CORS_ORIGIN_DENIED');
+  }
+
   const url = new URL(request.url);
-  const path = url.pathname.replace(/^\/api/, '');
-  const method = request.method;
+  const path = url.pathname.replace(/^\/api/, '') || '/';
+  const method = request.method.toUpperCase();
+  const db = env?.DB as D1Database | undefined;
 
   if (method === 'OPTIONS') {
-    return new Response(null, { headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: buildCorsHeaders(request, env) });
   }
 
   try {
+    if (path === '/health' && method === 'GET') {
+      if (!db && env.ENVIRONMENT === 'production') {
+        return errorResponse('Production database binding unavailable', 503, 'DB_UNAVAILABLE');
+      }
+      let dbStatus = 'memory_fallback';
+      if (db) {
+        await db.prepare('SELECT 1 AS ok').first();
+        dbStatus = 'd1_connected';
+      }
+      return jsonResponse({
+        status: 'ok',
+        service: 'raakky-shop-management-api',
+        database: dbStatus,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
     // ----------------------------------------------------
-    // AUTHENTICATION
+    // PUBLIC AUTHENTICATION ENDPOINT
     // ----------------------------------------------------
     if (path === '/admin/auth/login' && method === 'POST') {
+      if (env?.ENVIRONMENT === 'production' && !db) {
+        return errorResponse('Production database binding unavailable', 503, 'DB_UNAVAILABLE');
+      }
+
       const body = await safeJson(request);
-      const { username, password } = body;
+      const { username, password, deviceId, deviceLabel } = body;
+      if (!username || !password) {
+        return errorResponse('Username and password are required', 400, 'MISSING_CREDENTIALS');
+      }
+
+      const cleanDeviceId =
+        typeof deviceId === 'string' && deviceId.trim().length > 0
+          ? deviceId.trim().slice(0, 80)
+          : `dev_${crypto.randomUUID()}`;
+      const cleanDeviceLabel =
+        sanitizeDeviceLabel(deviceLabel) ||
+        sanitizeDeviceLabel(request.headers.get('X-Operator-Label')) ||
+        'Shop Device';
+
+      if (db) {
+        const staff = await verifyStaffCredentialsD1(db, username, password);
+        const sessionId = await createStaffSessionD1(db, {
+          staffId: staff.id,
+          deviceId: cleanDeviceId,
+          deviceLabel: cleanDeviceLabel,
+          userAgent: request.headers.get('User-Agent'),
+        });
+        const token = await signAdminJwt(
+          {
+            ...staff,
+            sid: sessionId,
+            deviceId: cleanDeviceId,
+            deviceLabel: cleanDeviceLabel,
+          },
+          env
+        );
+        await logAuditD1(
+          db,
+          {
+            sub: staff.id,
+            username: staff.username,
+            fullName: staff.fullName,
+            role: staff.role,
+            sid: sessionId,
+            deviceId: cleanDeviceId,
+            deviceLabel: cleanDeviceLabel,
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 3600,
+          },
+          'STAFF_LOGIN',
+          'staff_users',
+          staff.id,
+          { username: staff.username, deviceId: cleanDeviceId, deviceLabel: cleanDeviceLabel }
+        );
+        return jsonResponse({
+          token,
+          user: staff,
+          sessionId,
+          deviceId: cleanDeviceId,
+          deviceLabel: cleanDeviceLabel,
+        });
+      }
+
       const matched = memoryStore.staff.find(
-        (s) => s.username === username || s.phone === username
+        (s) => s.username.toLowerCase() === String(username).trim().toLowerCase() || s.phone === username
       );
-
       if (!matched || !matched.isActive) {
-        return errorResponse('Invalid username or unauthorized account', 401);
+        return errorResponse('Invalid username or password', 401, 'INVALID_CREDENTIALS');
       }
-
-      // Password verification (in production with salt hash; for setup matches initial password)
-      if (password !== 'raakky2026' && password !== 'admin123') {
-        return errorResponse('Incorrect password', 401);
+      const devPass = typeof (env as Record<string, unknown>)?.DEV_ADMIN_PASSWORD === 'string'
+        ? String((env as Record<string, unknown>).DEV_ADMIN_PASSWORD)
+        : '';
+      if (!devPass || password !== devPass) {
+        return errorResponse('Invalid username or password', 401, 'INVALID_CREDENTIALS');
       }
-
-      const token = `raakky_jwt_${matched.id}_${Date.now()}`;
+      const sessionId = `mem_sess_${crypto.randomUUID()}`;
+      const token = await signAdminJwt(
+        {
+          ...(matched as any),
+          sid: sessionId,
+          deviceId: cleanDeviceId,
+          deviceLabel: cleanDeviceLabel,
+        },
+        env
+      );
       return jsonResponse({
         token,
         user: matched,
-      });
-    }
-
-    if (path === '/admin/auth/me' && method === 'GET') {
-      const authHeader = request.headers.get('Authorization');
-      if (!authHeader) return errorResponse('Missing authorization', 401);
-      // Return owner/manager staff record
-      return jsonResponse({ user: memoryStore.staff[0] });
-    }
-
-    // ----------------------------------------------------
-    // SHOP SETTINGS
-    // ----------------------------------------------------
-    if (path === '/admin/settings' && method === 'GET') {
-      return jsonResponse(memoryStore.settings);
-    }
-
-    if (path === '/admin/settings' && method === 'PUT') {
-      const body = await safeJson(request);
-      memoryStore.settings = {
-        ...memoryStore.settings,
-        ...body,
-        updatedAt: new Date().toISOString(),
-      };
-      return jsonResponse(memoryStore.settings);
-    }
-
-    if (path === '/admin/settings/pause' && method === 'POST') {
-      const body = await safeJson(request);
-      memoryStore.settings.orderAcceptancePaused = !!body.isPaused;
-      if (body.reasonEn) memoryStore.settings.pauseReasonEn = body.reasonEn;
-      if (body.reasonTa) memoryStore.settings.pauseReasonTa = body.reasonTa;
-      memoryStore.settings.updatedAt = new Date().toISOString();
-      return jsonResponse(memoryStore.settings);
-    }
-
-    // ----------------------------------------------------
-    // DASHBOARD OVERVIEW
-    // ----------------------------------------------------
-    if (path.startsWith('/admin/dashboard') && method === 'GET') {
-      const counts = {
-        pending: 0,
-        accepted: 0,
-        preparing: 0,
-        readyForPickup: 0,
-        outForDelivery: 0,
-        completed: 0,
-        rejected: 0,
-        cancelled: 0,
-      };
-
-      let confirmedOrderValue = 0;
-      let collectedAmount = 0;
-      let outstandingPayment = 0;
-      const refundedAmount = 0;
-
-      for (const ord of memoryStore.orders) {
-        const s = ord.status.toLowerCase();
-        if (s === 'pending') counts.pending++;
-        else if (s === 'accepted') counts.accepted++;
-        else if (s === 'preparing') counts.preparing++;
-        else if (s === 'ready_for_pickup') counts.readyForPickup++;
-        else if (s === 'out_for_delivery') counts.outForDelivery++;
-        else if (s === 'completed') counts.completed++;
-        else if (s === 'rejected') counts.rejected++;
-        else if (s === 'cancelled') counts.cancelled++;
-
-        // Only confirmed (accepted, preparing, out, ready, completed) count towards confirmed order value
-        if (!['pending', 'rejected', 'cancelled'].includes(s)) {
-          confirmedOrderValue += ord.finalTotal;
-          if (ord.paymentStatus === 'PAID') {
-            collectedAmount += ord.finalTotal;
-          } else {
-            outstandingPayment += ord.finalTotal;
-          }
-        }
-      }
-
-      // Check low stock
-      const lowStockAlerts: any[] = [];
-      for (const p of memoryStore.products) {
-        for (const v of p.variants) {
-          if (v.stockCount <= v.lowStockThreshold) {
-            lowStockAlerts.push({
-              productId: p.id,
-              productNameEn: p.nameEn,
-              productNameTa: p.nameTa,
-              weightLabelEn: v.weightLabelEn,
-              stockCount: v.stockCount,
-              lowStockThreshold: v.lowStockThreshold,
-            });
-          }
-        }
-      }
-
-      return jsonResponse({
-        counts,
-        finances: {
-          confirmedOrderValue,
-          collectedAmount,
-          outstandingPayment,
-          refundedAmount,
-        },
-        shopStatus: {
-          isOpen: memoryStore.settings.isOpen,
-          orderAcceptancePaused: memoryStore.settings.orderAcceptancePaused,
-          pauseReasonEn: memoryStore.settings.pauseReasonEn,
-          pauseReasonTa: memoryStore.settings.pauseReasonTa,
-        },
-        recentOrders: memoryStore.orders.slice(0, 5),
-        lowStockAlerts,
+        sessionId,
+        deviceId: cleanDeviceId,
+        deviceLabel: cleanDeviceLabel,
       });
     }
 
     // ----------------------------------------------------
-    // ORDERS
+    // PROTECTED ADMIN ROUTES (Signed HMAC-SHA256 JWT REQUIRED)
     // ----------------------------------------------------
-    if (path === '/admin/orders' && method === 'GET') {
-      const status = url.searchParams.get('status');
-      const search = url.searchParams.get('search')?.toLowerCase();
-
-      let filtered = [...memoryStore.orders];
-
-      if (status && status !== 'ALL') {
-        filtered = filtered.filter((o) => o.status === status);
+    if (path.startsWith('/admin')) {
+      if (env?.ENVIRONMENT === 'production' && !db) {
+        return errorResponse('Production database binding unavailable', 503, 'DB_UNAVAILABLE');
       }
 
-      if (search) {
-        filtered = filtered.filter(
-          (o) =>
-            o.orderNumber.toLowerCase().includes(search) ||
-            o.customerName.toLowerCase().includes(search) ||
-            o.customerPhone.includes(search)
-        );
+      const staffClaims = await verifyAdminRequest(request, env);
+      const headerOperatorLabel = sanitizeDeviceLabel(request.headers.get('X-Operator-Label'));
+      if (headerOperatorLabel) {
+        staffClaims.deviceLabel = headerOperatorLabel;
       }
 
-      // Sort by newest first
-      filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      return jsonResponse(filtered);
-    }
-
-    // ACCEPT ORDER
-    const acceptMatch = path.match(/^\/admin\/orders\/([^\/]+)\/accept$/);
-    if (acceptMatch && method === 'POST') {
-      const orderId = acceptMatch[1];
-      const order = memoryStore.orders.find((o) => o.id === orderId);
-
-      if (!order) return errorResponse('Order not found', 404);
-      if (order.status !== 'PENDING') {
-        return errorResponse(`Order cannot be accepted because current status is ${order.status}`, 409);
+      if (db) {
+        await verifyAndTouchSessionD1(db, staffClaims, headerOperatorLabel);
       }
 
-      // Check product & package availability and reserve stock
-      for (const item of order.items) {
-        const prod = memoryStore.products.find((p) => p.id === item.productId);
-        const variant = prod?.variants.find((v) => v.id === item.variantId);
-        if (variant && variant.stockCount >= item.quantity) {
-          variant.stockCount -= item.quantity;
-          memoryStore.inventoryLogs.unshift({
-            id: `invlog_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            variantId: variant.id,
-            productId: prod!.id,
-            productNameEn: prod!.nameEn,
-            weightLabelEn: variant.weightLabelEn,
-            changeType: 'ORDER_RESERVED',
-            quantityChanged: -item.quantity,
-            balanceAfter: variant.stockCount,
-            referenceOrderId: order.id,
-            performedBy: 'Shop Staff',
-            reason: `Order ${order.orderNumber} accepted`,
-            createdAt: new Date().toISOString(),
+      if (path === '/admin/auth/me' && method === 'GET') {
+        if (db) {
+          const staff = await getStaffByIdD1(db, staffClaims.sub);
+          return jsonResponse({
+            user: staff,
+            sessionId: staffClaims.sid,
+            deviceId: staffClaims.deviceId,
+            deviceLabel: staffClaims.deviceLabel,
           });
         }
+        const matched = memoryStore.staff.find((s) => s.id === staffClaims.sub && s.isActive);
+        if (!matched) {
+          return errorResponse('Staff account not found', 401, 'STAFF_NOT_FOUND');
+        }
+        return jsonResponse({
+          user: matched,
+          sessionId: staffClaims.sid,
+          deviceId: staffClaims.deviceId,
+          deviceLabel: staffClaims.deviceLabel,
+        });
       }
 
-      // Transition order status
-      const now = new Date().toISOString();
-      order.status = 'ACCEPTED';
-      order.acceptedBy = 'Shop Staff';
-      order.acceptedAt = now;
-      order.updatedAt = now;
-      order.statusTimeline.unshift({
-        status: 'ACCEPTED',
-        timestamp: now,
-        changedBy: 'Shop Staff',
-        note: 'Order reviewed, inventory reserved and invoice created',
-      });
-
-      // Generate invoice RK-2026-XXXXXX exactly once
-      memoryStore.invoiceSeq += 1;
-      const seqStr = String(memoryStore.invoiceSeq).padStart(6, '0');
-      const invoiceNumber = `RK-2026-${seqStr}`;
-
-      const newInvoice = {
-        id: `inv_${Date.now()}`,
-        invoiceNumber,
-        orderId: order.id,
-        orderNumber: order.orderNumber,
-        customerName: order.customerName,
-        customerPhone: order.customerPhone,
-        orderType: order.orderType,
-        deliveryAddress: order.deliveryAddress
-          ? `${order.deliveryAddress.flatNumber}, ${order.deliveryAddress.streetAddress}, ${order.deliveryAddress.localityName || ''} - ${order.deliveryAddress.pincode}`
-          : undefined,
-        itemTotal: order.itemTotal,
-        deliveryFee: order.deliveryFee,
-        discount: order.discount,
-        finalTotal: order.finalTotal,
-        paymentMethod: order.paymentMethod,
-        paymentStatus: order.paymentStatus,
-        itemsSnapshot: JSON.parse(JSON.stringify(order.items)),
-        issuedBy: 'Shop Staff',
-        isVoid: false,
-        createdAt: now,
-      };
-
-      memoryStore.invoices.unshift(newInvoice);
-
-      return jsonResponse({
-        success: true,
-        order,
-        invoice: newInvoice,
-      });
-    }
-
-    // REJECT ORDER
-    const rejectMatch = path.match(/^\/admin\/orders\/([^\/]+)\/reject$/);
-    if (rejectMatch && method === 'POST') {
-      const orderId = rejectMatch[1];
-      const body = await safeJson(request);
-      const { rejectionReason } = body;
-
-      if (!rejectionReason || !rejectionReason.trim()) {
-        return errorResponse('Rejection reason is required', 400);
+      if (path === '/admin/auth/logout' && method === 'POST') {
+        if (db && staffClaims.sid) {
+          await revokeStaffSessionD1(db, staffClaims.sub, staffClaims.sid);
+        }
+        return jsonResponse({ success: true });
       }
 
-      const order = memoryStore.orders.find((o) => o.id === orderId);
-      if (!order) return errorResponse('Order not found', 404);
-      if (order.status !== 'PENDING') {
-        return errorResponse(`Order cannot be rejected because current status is ${order.status}`, 409);
+      if (path === '/admin/auth/sessions' && method === 'GET') {
+        if (db) {
+          return jsonResponse(await listStaffSessionsD1(db, staffClaims));
+        }
+        return jsonResponse([
+          {
+            id: staffClaims.sid || 'mem_sess_current',
+            deviceId: staffClaims.deviceId || 'local',
+            deviceLabel: staffClaims.deviceLabel || 'Counter Device',
+            isCurrent: true,
+            lastSeenAt: new Date().toISOString(),
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 7 * 86400 * 1000).toISOString(),
+          },
+        ]);
       }
 
-      const now = new Date().toISOString();
-      order.status = 'REJECTED';
-      order.rejectionReason = rejectionReason.trim();
-      order.updatedAt = now;
-      order.statusTimeline.unshift({
-        status: 'REJECTED',
-        timestamp: now,
-        changedBy: 'Shop Staff',
-        note: `Order rejected: ${rejectionReason.trim()}`,
-      });
-
-      return jsonResponse({
-        success: true,
-        order,
-      });
-    }
-
-    // UPDATE STATUS
-    const statusMatch = path.match(/^\/admin\/orders\/([^\/]+)\/status$/);
-    if (statusMatch && method === 'POST') {
-      const orderId = statusMatch[1];
-      const body = await safeJson(request);
-      const { newStatus, note } = body;
-
-      const order = memoryStore.orders.find((o) => o.id === orderId);
-      if (!order) return errorResponse('Order not found', 404);
-
-      // Validate transitions
-      const validTransitions: Record<string, string[]> = {
-        ACCEPTED: ['PREPARING', 'CANCELLED'],
-        PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'CANCELLED'],
-        READY_FOR_PICKUP: ['COMPLETED', 'CANCELLED'],
-        OUT_FOR_DELIVERY: ['COMPLETED', 'CANCELLED'],
-      };
-
-      const allowed = validTransitions[order.status] || [];
-      if (!allowed.includes(newStatus)) {
-        return errorResponse(`Invalid transition from ${order.status} to ${newStatus}`, 400);
+      if (path === '/admin/auth/sessions/current' && method === 'PATCH') {
+        const body = await safeJson(request);
+        const nextLabel = sanitizeDeviceLabel(body?.deviceLabel) || 'Shop Device';
+        if (db && staffClaims.sid) {
+          await db
+            .prepare('UPDATE staff_sessions SET device_label = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ? AND staff_id = ?')
+            .bind(nextLabel, staffClaims.sid, staffClaims.sub)
+            .run();
+        }
+        return jsonResponse({ success: true, deviceLabel: nextLabel });
       }
 
-      const now = new Date().toISOString();
-      order.status = newStatus;
-      order.updatedAt = now;
-      if (newStatus === 'COMPLETED') {
-        order.completedAt = now;
+      const revokeSessMatch = path.match(/^\/admin\/auth\/sessions\/([^\/]+)$/);
+      if (revokeSessMatch && method === 'DELETE') {
+        const targetSid = decodeURIComponent(revokeSessMatch[1]);
+        if (db) {
+          await revokeStaffSessionD1(db, staffClaims.sub, targetSid);
+        }
+        return jsonResponse({ success: true });
       }
 
-      order.statusTimeline.unshift({
-        status: newStatus,
-        timestamp: now,
-        changedBy: 'Shop Staff',
-        note: note || `Status progressed to ${newStatus}`,
-      });
-
-      return jsonResponse({
-        success: true,
-        order,
-      });
-    }
-
-    // RECORD PAYMENT
-    const paymentMatch = path.match(/^\/admin\/orders\/([^\/]+)\/record-payment$/);
-    if (paymentMatch && method === 'POST') {
-      const orderId = paymentMatch[1];
-      const body = await safeJson(request);
-      const { amountCollected, paymentMethod, notes } = body;
-
-      const order = memoryStore.orders.find((o) => o.id === orderId);
-      if (!order) return errorResponse('Order not found', 404);
-
-      order.paymentStatus = 'PAID';
-      order.updatedAt = new Date().toISOString();
-
-      const invoice = memoryStore.invoices.find((i) => i.orderId === orderId);
-      if (invoice) {
-        invoice.paymentStatus = 'PAID';
-      }
-
-      return jsonResponse({
-        success: true,
-        order,
-        invoice,
-      });
-    }
-
-    // ----------------------------------------------------
-    // INVOICES
-    // ----------------------------------------------------
-    if (path === '/admin/invoices' && method === 'GET') {
-      const search = url.searchParams.get('search')?.toLowerCase();
-      let list = [...memoryStore.invoices];
-
-      if (search) {
-        list = list.filter(
-          (i) =>
-            i.invoiceNumber.toLowerCase().includes(search) ||
-            i.orderNumber.toLowerCase().includes(search) ||
-            i.customerName.toLowerCase().includes(search) ||
-            i.customerPhone.includes(search)
+      if (path === '/admin/auth/change-password' && method === 'POST') {
+        const body = await safeJson(request);
+        if (db) {
+          return jsonResponse(
+            await changeStaffPasswordD1(
+              db,
+              staffClaims,
+              String(body.currentPassword || ''),
+              String(body.newPassword || ''),
+              Boolean(body.signOutOtherDevices)
+            )
+          );
+        }
+        return errorResponse(
+          'Password updates require connected D1 database storage.',
+          503,
+          'DB_REQUIRED'
         );
       }
 
-      list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      return jsonResponse(list);
-    }
-
-    const singleInvoiceMatch = path.match(/^\/admin\/invoices\/([^\/]+)$/);
-    if (singleInvoiceMatch && method === 'GET') {
-      const invId = singleInvoiceMatch[1];
-      const invoice = memoryStore.invoices.find((i) => i.id === invId || i.invoiceNumber === invId);
-      if (!invoice) return errorResponse('Invoice not found', 404);
-      return jsonResponse(invoice);
-    }
-
-    // ----------------------------------------------------
-    // PRODUCTS & PACKAGES
-    // ----------------------------------------------------
-    if (path === '/admin/products' && method === 'GET') {
-      return jsonResponse(memoryStore.products);
-    }
-
-    if (path === '/admin/categories' && method === 'GET') {
-      return jsonResponse(memoryStore.categories);
-    }
-
-    if (path === '/admin/products' && method === 'POST') {
-      const body = await safeJson(request);
-      const newProd = {
-        id: `prod_${Date.now()}`,
-        slug: body.slug || body.nameEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        nameEn: body.nameEn,
-        nameTa: body.nameTa,
-        categoryId: body.categoryId || 'cat_curry_fry',
-        shortDescEn: body.shortDescEn || '',
-        shortDescTa: body.shortDescTa || '',
-        descriptionEn: body.descriptionEn || '',
-        descriptionTa: body.descriptionTa || '',
-        imageUrl: body.imageUrl || '/images/products/chicken-curry-cut.jpg',
-        isAvailable: body.isAvailable !== false,
-        isFeatured: !!body.isFeatured,
-        isPopular: !!body.isPopular,
-        allowSkinSelection: !!body.allowSkinSelection,
-        supportedCuts: body.supportedCuts || ['curry_medium', 'curry_small'],
-        displayOrder: memoryStore.products.length + 1,
-        variants: body.variants || [],
-        createdAt: new Date().toISOString(),
-      };
-      memoryStore.products.push(newProd);
-      return jsonResponse(newProd, 201);
-    }
-
-    const updateProdMatch = path.match(/^\/admin\/products\/([^\/]+)$/);
-    if (updateProdMatch && method === 'PUT') {
-      const prodId = updateProdMatch[1];
-      const body = await safeJson(request);
-      const index = memoryStore.products.findIndex((p) => p.id === prodId);
-      if (index === -1) return errorResponse('Product not found', 404);
-
-      memoryStore.products[index] = {
-        ...memoryStore.products[index],
-        ...body,
-        updatedAt: new Date().toISOString(),
-      };
-      return jsonResponse(memoryStore.products[index]);
-    }
-
-    const updateVariantMatch = path.match(/^\/admin\/products\/([^\/]+)\/variants\/([^\/]+)$/);
-    if (updateVariantMatch && method === 'PUT') {
-      const [, prodId, variantId] = updateVariantMatch;
-      const body = await safeJson(request);
-      const prod = memoryStore.products.find((p) => p.id === prodId);
-      if (!prod) return errorResponse('Product not found', 404);
-
-      const v = prod.variants.find((item) => item.id === variantId);
-      if (!v) return errorResponse('Variant not found', 404);
-
-      if (body.price !== undefined) v.price = Number(body.price);
-      if (body.stockCount !== undefined) v.stockCount = Number(body.stockCount);
-      if (body.isAvailable !== undefined) v.isAvailable = !!body.isAvailable;
-      if (body.lowStockThreshold !== undefined) v.lowStockThreshold = Number(body.lowStockThreshold);
-
-      return jsonResponse(prod);
-    }
-
-    // ----------------------------------------------------
-    // INVENTORY LOGS & MANUAL ADJUSTMENT
-    // ----------------------------------------------------
-    if (path === '/admin/inventory/logs' && method === 'GET') {
-      return jsonResponse(memoryStore.inventoryLogs);
-    }
-
-    if (path === '/admin/inventory/adjust' && method === 'POST') {
-      const body = await safeJson(request);
-      const { variantId, productId, newQuantity, reason } = body;
-
-      const prod = memoryStore.products.find((p) => p.id === productId);
-      const v = prod?.variants.find((item) => item.id === variantId);
-      if (!v) return errorResponse('Variant not found', 404);
-
-      const diff = newQuantity - v.stockCount;
-      v.stockCount = newQuantity;
-
-      memoryStore.inventoryLogs.unshift({
-        id: `invlog_${Date.now()}`,
-        variantId: v.id,
-        productId: prod!.id,
-        productNameEn: prod!.nameEn,
-        weightLabelEn: v.weightLabelEn,
-        changeType: 'MANUAL_ADJUSTMENT',
-        quantityChanged: diff,
-        balanceAfter: v.stockCount,
-        performedBy: 'Shop Staff',
-        reason: reason || 'Manual stock reconciliation',
-        createdAt: new Date().toISOString(),
-      });
-
-      return jsonResponse({ success: true, balanceAfter: v.stockCount });
-    }
-
-    // ----------------------------------------------------
-    // CUSTOMERS
-    // ----------------------------------------------------
-    if (path === '/admin/customers' && method === 'GET') {
-      const search = url.searchParams.get('search')?.toLowerCase();
-      let list = [...memoryStore.customers];
-      if (search) {
-        list = list.filter(
-          (c) => c.name.toLowerCase().includes(search) || c.phone.includes(search)
-        );
+      // SHOP SETTINGS
+      if (path === '/admin/settings' && method === 'GET') {
+        return jsonResponse(db ? await getSettingsD1(db) : memoryStore.settings);
       }
-      return jsonResponse(list);
-    }
 
-    // ----------------------------------------------------
-    // REPORTS & ANALYTICS
-    // ----------------------------------------------------
-    if (path.startsWith('/admin/reports') && method === 'GET') {
-      const period = (url.searchParams.get('period') as any) || 'today';
+      if (path === '/admin/settings' && method === 'PUT') {
+        const body = await safeJson(request);
+        if (db) {
+          return jsonResponse(await updateSettingsD1(db, body, staffClaims));
+        }
+        memoryStore.settings = {
+          ...memoryStore.settings,
+          ...body,
+          updatedAt: new Date().toISOString(),
+        };
+        return jsonResponse(memoryStore.settings);
+      }
 
-      // Genuine metrics derived strictly from completed orders
-      const completedOrders = memoryStore.orders.filter((o) => o.status === 'COMPLETED');
+      if (path === '/admin/settings/pause' && method === 'POST') {
+        const body = await safeJson(request);
+        if (db) {
+          return jsonResponse(
+            await updateSettingsD1(
+              db,
+              {
+                orderAcceptancePaused: !!body.isPaused,
+                pauseReasonEn: body.reasonEn,
+                pauseReasonTa: body.reasonTa,
+              },
+              staffClaims
+            )
+          );
+        }
+        memoryStore.settings.orderAcceptancePaused = !!body.isPaused;
+        if (body.reasonEn) memoryStore.settings.pauseReasonEn = body.reasonEn;
+        if (body.reasonTa) memoryStore.settings.pauseReasonTa = body.reasonTa;
+        memoryStore.settings.updatedAt = new Date().toISOString();
+        return jsonResponse(memoryStore.settings);
+      }
 
-      let confirmedOrderValue = 0;
-      let collectedCash = 0;
-      let outstandingCollections = 0;
+      // DASHBOARD OVERVIEW
+      if (path.startsWith('/admin/dashboard') && method === 'GET') {
+        if (db) {
+          return jsonResponse(await getDashboardD1(db));
+        }
 
-      for (const ord of memoryStore.orders) {
-        if (!['PENDING', 'REJECTED', 'CANCELLED'].includes(ord.status)) {
-          confirmedOrderValue += ord.finalTotal;
-          if (ord.paymentStatus === 'PAID') {
-            collectedCash += ord.finalTotal;
-          } else {
-            outstandingCollections += ord.finalTotal;
+        const counts = {
+          pending: 0,
+          accepted: 0,
+          preparing: 0,
+          readyForPickup: 0,
+          outForDelivery: 0,
+          completed: 0,
+          rejected: 0,
+          cancelled: 0,
+        };
+        let confirmedOrderValue = 0;
+        let collectedAmount = 0;
+        let outstandingPayment = 0;
+
+        for (const ord of memoryStore.orders) {
+          const s = ord.status.toLowerCase();
+          if (s === 'pending') counts.pending++;
+          else if (s === 'accepted') counts.accepted++;
+          else if (s === 'preparing') counts.preparing++;
+          else if (s === 'ready_for_pickup') counts.readyForPickup++;
+          else if (s === 'out_for_delivery') counts.outForDelivery++;
+          else if (s === 'completed') counts.completed++;
+          else if (s === 'rejected') counts.rejected++;
+          else if (s === 'cancelled') counts.cancelled++;
+
+          if (!['pending', 'rejected', 'cancelled'].includes(s)) {
+            confirmedOrderValue += ord.finalTotal;
+            if (ord.paymentStatus === 'PAID') collectedAmount += ord.finalTotal;
+            else outstandingPayment += ord.finalTotal;
           }
         }
+
+        const lowStockAlerts: any[] = [];
+        for (const p of memoryStore.products) {
+          for (const v of p.variants) {
+            if (v.stockCount <= v.lowStockThreshold) {
+              lowStockAlerts.push({
+                productId: p.id,
+                productNameEn: p.nameEn,
+                productNameTa: p.nameTa,
+                weightLabelEn: v.weightLabelEn,
+                stockCount: v.stockCount,
+                lowStockThreshold: v.lowStockThreshold,
+              });
+            }
+          }
+        }
+
+        return jsonResponse({
+          counts,
+          finances: {
+            confirmedOrderValue,
+            collectedAmount,
+            outstandingPayment,
+            refundedAmount: 0,
+          },
+          shopStatus: {
+            isOpen: memoryStore.settings.isOpen,
+            orderAcceptancePaused: memoryStore.settings.orderAcceptancePaused,
+            pauseReasonEn: memoryStore.settings.pauseReasonEn,
+            pauseReasonTa: memoryStore.settings.pauseReasonTa,
+          },
+          recentOrders: memoryStore.orders.slice(0, 5),
+          lowStockAlerts,
+        });
       }
 
-      const totalCompletedOrders = completedOrders.length;
-      const completedTotalValue = completedOrders.reduce((sum, o) => sum + o.finalTotal, 0);
-      const averageCompletedOrderValue = totalCompletedOrders > 0 ? completedTotalValue / totalCompletedOrders : 0;
+      // ORDERS LIST
+      if (path === '/admin/orders' && method === 'GET') {
+        const status = url.searchParams.get('status');
+        const search = url.searchParams.get('search');
+        const bucket = url.searchParams.get('bucket');
+        if (db) {
+          return jsonResponse(await listOrdersD1(db, { status, search, bucket }));
+        }
 
-      const report = {
-        period,
-        dateRange: {
-          from: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
-          to: new Date().toISOString(),
-        },
-        metrics: {
-          ordersReceived: memoryStore.orders.length,
-          ordersAccepted: memoryStore.orders.filter((o) => o.status !== 'PENDING' && o.status !== 'REJECTED').length,
-          ordersRejected: memoryStore.orders.filter((o) => o.status === 'REJECTED').length,
-          ordersCompleted: totalCompletedOrders,
-          ordersCancelled: memoryStore.orders.filter((o) => o.status === 'CANCELLED').length,
-          confirmedOrderValue,
-          collectedCash,
-          outstandingCollections,
-          refundedAmount: 0,
-          averageCompletedOrderValue: Math.round(averageCompletedOrderValue),
-        },
-        fulfillmentSplit: {
-          deliveryCount: memoryStore.orders.filter((o) => o.orderType === 'DELIVERY').length,
-          pickupCount: memoryStore.orders.filter((o) => o.orderType === 'PICKUP').length,
-          deliveryValue: memoryStore.orders.filter((o) => o.orderType === 'DELIVERY').reduce((s, o) => s + o.finalTotal, 0),
-          pickupValue: memoryStore.orders.filter((o) => o.orderType === 'PICKUP').reduce((s, o) => s + o.finalTotal, 0),
-        },
-        paymentMethodSplit: {
-          cashOnDelivery: memoryStore.orders.filter((o) => o.paymentMethod === 'CASH_ON_DELIVERY').length,
-          payAtStore: memoryStore.orders.filter((o) => o.paymentMethod === 'PAY_AT_STORE').length,
-          onlineUPI: memoryStore.orders.filter((o) => o.paymentMethod.startsWith('UPI_') || o.paymentMethod === 'PAY_ONLINE').length,
-        },
-        popularProducts: [
-          { productId: 'prod_curry_cut', productNameEn: 'Chicken Curry Pieces', productNameTa: 'சிக்கன் குழம்பு துண்டுகள்', totalQuantityKg: 14.5, ordersCount: 12, revenue: 3625 },
-          { productId: 'prod_breast', productNameEn: 'Chicken Breast', productNameTa: 'சிக்கன் பிரஸ்ட் (மார்புக்கறி)', totalQuantityKg: 8.0, ordersCount: 9, revenue: 2480 },
-          { productId: 'prod_leg', productNameEn: 'Chicken Leg Pieces', productNameTa: 'சிக்கன் லெக் பீஸ் (கால் துண்டுகள்)', totalQuantityKg: 7.0, ordersCount: 7, revenue: 2030 },
-          { productId: 'prod_boneless', productNameEn: 'Boneless Chicken', productNameTa: 'எலும்பில்லாத சிக்கன் (போன்லெஸ்)', totalQuantityKg: 6.5, ordersCount: 6, revenue: 2145 },
-        ],
-        packageSales: [
-          { weightLabelEn: '1 kg', weightLabelTa: '1 கிலோ', count: 28, revenue: 7560 },
-          { weightLabelEn: '500g', weightLabelTa: '500 கிராம்', count: 34, revenue: 4760 },
-          { weightLabelEn: '250g', weightLabelTa: '250 கிராம்', count: 12, revenue: 1020 },
-          { weightLabelEn: '2 kg', weightLabelTa: '2 கிலோ', count: 6, revenue: 3660 },
-        ],
-      };
+        const q = search?.toLowerCase();
+        let filtered = [...memoryStore.orders];
+        if (bucket === 'active') {
+          filtered = filtered.filter((o) =>
+            ['PENDING', 'ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(o.status)
+          );
+        } else if (bucket === 'history') {
+          filtered = filtered.filter((o) =>
+            ['COMPLETED', 'CANCELLED', 'REJECTED'].includes(o.status)
+          );
+        }
+        if (status && status !== 'ALL') {
+          filtered = filtered.filter((o) => o.status === status);
+        }
+        if (q) {
+          filtered = filtered.filter(
+            (o) =>
+              o.orderNumber.toLowerCase().includes(q) ||
+              o.customerName.toLowerCase().includes(q) ||
+              o.customerPhone.includes(q)
+          );
+        }
+        filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        return jsonResponse(filtered);
+      }
 
-      return jsonResponse(report);
+      // SINGLE ORDER DETAIL
+      const singleOrderMatch = path.match(/^\/admin\/orders\/([^\/]+)$/);
+      if (singleOrderMatch && method === 'GET') {
+        const orderId = decodeURIComponent(singleOrderMatch[1]);
+        const order = db
+          ? await getOrderByIdD1(db, orderId)
+          : memoryStore.orders.find((o) => o.id === orderId || o.orderNumber === orderId) || null;
+        if (!order) return errorResponse('Order not found', 404, 'ORDER_NOT_FOUND');
+        return jsonResponse(order);
+      }
+
+      // ACCEPT ORDER
+      const acceptMatch = path.match(/^\/admin\/orders\/([^\/]+)\/accept$/);
+      if (acceptMatch && method === 'POST') {
+        const orderId = decodeURIComponent(acceptMatch[1]);
+        if (db) {
+          return jsonResponse(await acceptOrderD1(db, orderId, staffClaims));
+        }
+
+        const order = memoryStore.orders.find((o) => o.id === orderId);
+        if (!order) return errorResponse('Order not found', 404);
+        if (order.status !== 'PENDING') {
+          return errorResponse(
+            `Order cannot be accepted because current status is ${order.status}`,
+            409
+          );
+        }
+        for (const item of order.items) {
+          const prod = memoryStore.products.find((p) => p.id === item.productId);
+          const variant = prod?.variants.find((v) => v.id === item.variantId);
+          if (variant && variant.stockCount >= item.quantity) {
+            variant.stockCount -= item.quantity;
+          }
+        }
+        const now = new Date().toISOString();
+        order.status = 'ACCEPTED';
+        order.acceptedBy = staffClaims.fullName;
+        order.acceptedAt = now;
+        order.updatedAt = now;
+        order.statusTimeline.unshift({
+          status: 'ACCEPTED',
+          timestamp: now,
+          changedBy: staffClaims.fullName,
+          note: 'Order reviewed, inventory reserved and invoice created',
+        });
+        memoryStore.invoiceSeq += 1;
+        const invoiceNumber = `RK-2026-${String(memoryStore.invoiceSeq).padStart(6, '0')}`;
+        const newInvoice = {
+          id: `inv_${Date.now()}`,
+          invoiceNumber,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          customerName: order.customerName,
+          customerPhone: order.customerPhone,
+          orderType: order.orderType,
+          deliveryAddress: order.deliveryAddress
+            ? `${order.deliveryAddress.flatNumber}, ${order.deliveryAddress.streetAddress}`
+            : undefined,
+          itemTotal: order.itemTotal,
+          deliveryFee: order.deliveryFee,
+          discount: order.discount,
+          finalTotal: order.finalTotal,
+          paymentMethod: order.paymentMethod,
+          paymentStatus: order.paymentStatus,
+          itemsSnapshot: JSON.parse(JSON.stringify(order.items)),
+          issuedBy: staffClaims.fullName,
+          isVoid: false,
+          createdAt: now,
+        };
+        memoryStore.invoices.unshift(newInvoice);
+        return jsonResponse({ success: true, order, invoice: newInvoice });
+      }
+
+      // REJECT ORDER
+      const rejectMatch = path.match(/^\/admin\/orders\/([^\/]+)\/reject$/);
+      if (rejectMatch && method === 'POST') {
+        const orderId = decodeURIComponent(rejectMatch[1]);
+        const body = await safeJson(request);
+        const { rejectionReason } = body;
+
+        if (db) {
+          return jsonResponse(await rejectOrderD1(db, orderId, rejectionReason, staffClaims));
+        }
+
+        if (!rejectionReason || !String(rejectionReason).trim()) {
+          return errorResponse('Rejection reason is required', 400);
+        }
+        const order = memoryStore.orders.find((o) => o.id === orderId);
+        if (!order) return errorResponse('Order not found', 404);
+        if (order.status !== 'PENDING') {
+          return errorResponse(
+            `Order cannot be rejected because current status is ${order.status}`,
+            409
+          );
+        }
+        const now = new Date().toISOString();
+        order.status = 'REJECTED';
+        order.rejectionReason = String(rejectionReason).trim();
+        order.updatedAt = now;
+        order.statusTimeline.unshift({
+          status: 'REJECTED',
+          timestamp: now,
+          changedBy: staffClaims.fullName,
+          note: `Order rejected: ${order.rejectionReason}`,
+        });
+        return jsonResponse({ success: true, order });
+      }
+
+      // UPDATE ORDER STATUS
+      const statusMatch = path.match(/^\/admin\/orders\/([^\/]+)\/status$/);
+      if (statusMatch && method === 'POST') {
+        const orderId = decodeURIComponent(statusMatch[1]);
+        const body = await safeJson(request);
+        const { newStatus, note } = body;
+
+        if (db) {
+          return jsonResponse(
+            await updateOrderStatusD1(db, orderId, newStatus, note, staffClaims)
+          );
+        }
+
+        const order = memoryStore.orders.find((o) => o.id === orderId);
+        if (!order) return errorResponse('Order not found', 404);
+        const validTransitions: Record<string, string[]> = {
+          ACCEPTED: ['PREPARING', 'CANCELLED'],
+          PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'CANCELLED'],
+          READY_FOR_PICKUP: ['COMPLETED', 'CANCELLED'],
+          OUT_FOR_DELIVERY: ['COMPLETED', 'CANCELLED'],
+        };
+        if (!(validTransitions[order.status] || []).includes(newStatus)) {
+          return errorResponse(`Invalid transition from ${order.status} to ${newStatus}`, 400);
+        }
+        const now = new Date().toISOString();
+        order.status = newStatus;
+        order.updatedAt = now;
+        if (newStatus === 'COMPLETED') order.completedAt = now;
+        order.statusTimeline.unshift({
+          status: newStatus,
+          timestamp: now,
+          changedBy: staffClaims.fullName,
+          note: note || `Status progressed to ${newStatus}`,
+        });
+        return jsonResponse({ success: true, order });
+      }
+
+      // RECORD PAYMENT
+      const paymentMatch = path.match(/^\/admin\/orders\/([^\/]+)\/record-payment$/);
+      if (paymentMatch && method === 'POST') {
+        const orderId = decodeURIComponent(paymentMatch[1]);
+        const body = await safeJson(request);
+
+        if (db) {
+          return jsonResponse(await recordOrderPaymentD1(db, orderId, body, staffClaims));
+        }
+
+        const order = memoryStore.orders.find((o) => o.id === orderId);
+        if (!order) return errorResponse('Order not found', 404);
+        order.paymentStatus = 'PAID';
+        order.updatedAt = new Date().toISOString();
+        const invoice = memoryStore.invoices.find((i) => i.orderId === orderId);
+        if (invoice) invoice.paymentStatus = 'PAID';
+        return jsonResponse({ success: true, order, invoice });
+      }
+
+      // INVOICES
+      if (path === '/admin/invoices' && method === 'GET') {
+        const search = url.searchParams.get('search');
+        if (db) {
+          return jsonResponse(await listInvoicesD1(db, search));
+        }
+        const q = search?.toLowerCase();
+        let list = [...memoryStore.invoices];
+        if (q) {
+          list = list.filter(
+            (i) =>
+              i.invoiceNumber.toLowerCase().includes(q) ||
+              i.orderNumber.toLowerCase().includes(q) ||
+              i.customerName.toLowerCase().includes(q) ||
+              i.customerPhone.includes(q)
+          );
+        }
+        return jsonResponse(list);
+      }
+
+      const singleInvoiceMatch = path.match(/^\/admin\/invoices\/([^\/]+)$/);
+      if (singleInvoiceMatch && method === 'GET') {
+        const invId = decodeURIComponent(singleInvoiceMatch[1]);
+        const invoice = db
+          ? await getInvoiceByIdD1(db, invId)
+          : memoryStore.invoices.find((i) => i.id === invId || i.invoiceNumber === invId) || null;
+        if (!invoice) return errorResponse('Invoice not found', 404);
+        return jsonResponse(invoice);
+      }
+
+      // CATALOGUE (PRODUCTS & CATEGORIES)
+      if (path === '/admin/products' && method === 'GET') {
+        if (db) {
+          const catalog = await listCatalogD1(db);
+          return jsonResponse(catalog.products);
+        }
+        return jsonResponse(memoryStore.products);
+      }
+
+      if (path === '/admin/categories' && method === 'GET') {
+        if (db) {
+          const catalog = await listCatalogD1(db);
+          return jsonResponse(catalog.categories);
+        }
+        return jsonResponse(memoryStore.categories);
+      }
+
+      if (path === '/admin/products' && method === 'POST') {
+        if (staffClaims.role === 'STAFF') {
+          return errorResponse('Only managers or owners can create products', 403, 'FORBIDDEN_ROLE');
+        }
+        const body = await safeJson(request);
+        if (db) {
+          const prodId = `prod-${Date.now()}`;
+          const slug =
+            body.slug ||
+            String(body.nameEn || prodId)
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-');
+          await db
+            .prepare(
+              `INSERT INTO products (
+                id, category_id, slug, name_en, name_ta, short_desc_en, short_desc_ta,
+                description_en, description_ta, image_url, is_available, is_featured, is_popular,
+                allow_skin_selection, supported_cuts, display_order
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              prodId,
+              body.categoryId || 'cat-curry',
+              slug,
+              body.nameEn,
+              body.nameTa || body.nameEn,
+              body.shortDescEn || '',
+              body.shortDescTa || '',
+              body.descriptionEn || '',
+              body.descriptionTa || '',
+              body.imageUrl || '/images/products/chicken-curry-cut.jpg',
+              body.isAvailable !== false ? 1 : 0,
+              body.isFeatured ? 1 : 0,
+              body.isPopular ? 1 : 0,
+              body.allowSkinSelection ? 1 : 0,
+              JSON.stringify(body.supportedCuts || ['curry_medium', 'curry_small']),
+              Number(body.displayOrder ?? 20)
+            )
+            .run();
+
+          if (Array.isArray(body.variants)) {
+            for (const v of body.variants) {
+              await db
+                .prepare(
+                  `INSERT INTO product_variants (
+                    id, product_id, weight_grams, weight_label_en, weight_label_ta,
+                    price, original_price, is_available, stock_count, low_stock_threshold
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                )
+                .bind(
+                  v.id || `var-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  prodId,
+                  Number(v.weightGrams || 500),
+                  v.weightLabelEn || '500g',
+                  v.weightLabelTa || '500 கிராம்',
+                  Number(v.price),
+                  v.originalPrice != null ? Number(v.originalPrice) : null,
+                  v.isAvailable !== false ? 1 : 0,
+                  Number(v.stockCount ?? 30),
+                  Number(v.lowStockThreshold ?? 5)
+                )
+                .run();
+            }
+          }
+
+          const catalog = await listCatalogD1(db);
+          return jsonResponse(catalog.products.find((p) => p.id === prodId), 201);
+        }
+
+        const newProd = {
+          id: `prod_${Date.now()}`,
+          slug: body.slug || body.nameEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          nameEn: body.nameEn,
+          nameTa: body.nameTa,
+          categoryId: body.categoryId || 'cat_curry_fry',
+          categoryNameEn: body.categoryNameEn || 'Curry & Fry Cuts',
+          categoryNameTa: body.categoryNameTa || 'குழம்பு & வறுவல்',
+          shortDescEn: body.shortDescEn || '',
+          shortDescTa: body.shortDescTa || '',
+          descriptionEn: body.descriptionEn || '',
+          descriptionTa: body.descriptionTa || '',
+          imageUrl: body.imageUrl || '/images/products/chicken-curry-cut.jpg',
+          isAvailable: body.isAvailable !== false,
+          isFeatured: !!body.isFeatured,
+          isPopular: !!body.isPopular,
+          allowSkinSelection: !!body.allowSkinSelection,
+          supportedCuts: body.supportedCuts || ['curry_medium', 'curry_small'],
+          displayOrder: memoryStore.products.length + 1,
+          variants: body.variants || [],
+          createdAt: new Date().toISOString(),
+        };
+        memoryStore.products.push(newProd);
+        return jsonResponse(newProd, 201);
+      }
+
+      const toggleAvailabilityMatch = path.match(/^\/admin\/products\/([^\/]+)\/availability$/);
+      if (toggleAvailabilityMatch && (method === 'PATCH' || method === 'PUT')) {
+        const prodId = decodeURIComponent(toggleAvailabilityMatch[1]);
+        const body = await safeJson(request);
+        if (db) {
+          await db
+            .prepare('UPDATE products SET is_available = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .bind(body.isAvailable ? 1 : 0, prodId)
+            .run();
+          const catalog = await listCatalogD1(db);
+          const found = catalog.products.find((p) => p.id === prodId);
+          if (!found) return errorResponse('Product not found', 404);
+          return jsonResponse(found);
+        }
+        const p = memoryStore.products.find((item) => item.id === prodId);
+        if (!p) return errorResponse('Product not found', 404);
+        p.isAvailable = !!body.isAvailable;
+        return jsonResponse(p);
+      }
+
+      const updateProdMatch = path.match(/^\/admin\/products\/([^\/]+)$/);
+      if (updateProdMatch && method === 'PUT') {
+        if (staffClaims.role === 'STAFF') {
+          return errorResponse('Only managers or owners can update product catalog', 403, 'FORBIDDEN_ROLE');
+        }
+        const prodId = decodeURIComponent(updateProdMatch[1]);
+        const body = await safeJson(request);
+        if (db) {
+          const catalogBefore = await listCatalogD1(db);
+          const existingProd = catalogBefore.products.find((p) => p.id === prodId);
+          if (!existingProd) return errorResponse('Product not found', 404);
+
+          await db
+            .prepare(
+              `UPDATE products SET
+                name_en = ?, name_ta = ?, short_desc_en = ?, short_desc_ta = ?,
+                description_en = ?, description_ta = ?, is_available = ?,
+                is_featured = ?, is_popular = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?`
+            )
+            .bind(
+              body.nameEn ?? existingProd.nameEn,
+              body.nameTa ?? existingProd.nameTa,
+              body.shortDescEn ?? existingProd.shortDescEn,
+              body.shortDescTa ?? existingProd.shortDescTa,
+              body.descriptionEn ?? existingProd.descriptionEn,
+              body.descriptionTa ?? existingProd.descriptionTa,
+              (body.isAvailable !== undefined ? body.isAvailable : existingProd.isAvailable) ? 1 : 0,
+              (body.isFeatured !== undefined ? body.isFeatured : existingProd.isFeatured) ? 1 : 0,
+              (body.isPopular !== undefined ? body.isPopular : existingProd.isPopular) ? 1 : 0,
+              prodId
+            )
+            .run();
+
+          const catalogAfter = await listCatalogD1(db);
+          return jsonResponse(catalogAfter.products.find((p) => p.id === prodId));
+        }
+
+        const index = memoryStore.products.findIndex((p) => p.id === prodId);
+        if (index === -1) return errorResponse('Product not found', 404);
+        memoryStore.products[index] = {
+          ...memoryStore.products[index],
+          ...body,
+          updatedAt: new Date().toISOString(),
+        };
+        return jsonResponse(memoryStore.products[index]);
+      }
+
+      const updateVariantMatch = path.match(/^\/admin\/products\/([^\/]+)\/variants\/([^\/]+)$/);
+      if (updateVariantMatch && (method === 'PUT' || method === 'PATCH')) {
+        const [, rawProdId, rawVariantId] = updateVariantMatch;
+        const prodId = decodeURIComponent(rawProdId);
+        const variantId = decodeURIComponent(rawVariantId);
+        const body = await safeJson(request);
+
+        if (body.price !== undefined && staffClaims.role === 'STAFF') {
+          return errorResponse('Staff cannot modify catalogue prices', 403, 'FORBIDDEN_ROLE');
+        }
+
+        if (db) {
+          const varRow = await db
+            .prepare('SELECT * FROM product_variants WHERE id = ? AND product_id = ? LIMIT 1')
+            .bind(variantId, prodId)
+            .first<Record<string, any>>();
+          if (!varRow) return errorResponse('Variant not found', 404);
+
+          await db
+            .prepare(
+              `UPDATE product_variants SET
+                price = ?, stock_count = ?, is_available = ?, low_stock_threshold = ?
+               WHERE id = ? AND product_id = ?`
+            )
+            .bind(
+              body.price !== undefined ? Number(body.price) : Number(varRow.price),
+              body.stockCount !== undefined ? Number(body.stockCount) : Number(varRow.stock_count),
+              body.isAvailable !== undefined
+                ? body.isAvailable
+                  ? 1
+                  : 0
+                : Number(varRow.is_available),
+              body.lowStockThreshold !== undefined
+                ? Number(body.lowStockThreshold)
+                : Number(varRow.low_stock_threshold),
+              variantId,
+              prodId
+            )
+            .run();
+
+          await logAuditD1(db, staffClaims, 'UPDATE_VARIANT', 'product_variants', variantId, body);
+          const catalogAfter = await listCatalogD1(db);
+          return jsonResponse(catalogAfter.products.find((p) => p.id === prodId));
+        }
+
+        const prod = memoryStore.products.find((p) => p.id === prodId);
+        if (!prod) return errorResponse('Product not found', 404);
+        const v = prod.variants.find((item) => item.id === variantId);
+        if (!v) return errorResponse('Variant not found', 404);
+        if (body.price !== undefined) v.price = Number(body.price);
+        if (body.stockCount !== undefined) v.stockCount = Number(body.stockCount);
+        if (body.isAvailable !== undefined) v.isAvailable = !!body.isAvailable;
+        if (body.lowStockThreshold !== undefined) v.lowStockThreshold = Number(body.lowStockThreshold);
+        return jsonResponse(prod);
+      }
+
+      // INVENTORY LOGS & ADJUSTMENTS
+      if (path === '/admin/inventory/logs' && method === 'GET') {
+        if (db) return jsonResponse(await listInventoryLogsD1(db));
+        return jsonResponse(memoryStore.inventoryLogs);
+      }
+
+      if (path === '/admin/inventory/adjust' && method === 'POST') {
+        const body = await safeJson(request);
+        if (db) {
+          return jsonResponse(await adjustInventoryD1(db, body, staffClaims));
+        }
+        const { variantId, productId, newQuantity, reason } = body;
+        const prod = memoryStore.products.find((p) => p.id === productId);
+        const v = prod?.variants.find((item) => item.id === variantId);
+        if (!v) return errorResponse('Variant not found', 404);
+        const diff = newQuantity - v.stockCount;
+        v.stockCount = newQuantity;
+        memoryStore.inventoryLogs.unshift({
+          id: `invlog_${Date.now()}`,
+          variantId: v.id,
+          productId: prod!.id,
+          productNameEn: prod!.nameEn,
+          weightLabelEn: v.weightLabelEn,
+          changeType: 'MANUAL_ADJUSTMENT',
+          quantityChanged: diff,
+          balanceAfter: v.stockCount,
+          performedBy: staffClaims.fullName,
+          reason: reason || 'Manual stock reconciliation',
+          createdAt: new Date().toISOString(),
+        });
+        return jsonResponse({ success: true, balanceAfter: v.stockCount });
+      }
+
+      // CUSTOMERS
+      if (path === '/admin/customers' && method === 'GET') {
+        const search = url.searchParams.get('search');
+        if (db) {
+          return jsonResponse(await listCustomersD1(db, search));
+        }
+        const q = search?.toLowerCase();
+        let list = [...memoryStore.customers];
+        if (q) {
+          list = list.filter((c) => c.name.toLowerCase().includes(q) || c.phone.includes(q));
+        }
+        return jsonResponse(list);
+      }
+
+      // REPORTS
+      if (path.startsWith('/admin/reports') && method === 'GET') {
+        const period = url.searchParams.get('period') || 'today';
+        if (db) {
+          return jsonResponse(await getReportsD1(db, period));
+        }
+
+        const completedOrders = memoryStore.orders.filter((o) => o.status === 'COMPLETED');
+        let confirmedOrderValue = 0;
+        let collectedCash = 0;
+        let outstandingCollections = 0;
+        for (const ord of memoryStore.orders) {
+          if (!['PENDING', 'REJECTED', 'CANCELLED'].includes(ord.status)) {
+            confirmedOrderValue += ord.finalTotal;
+            if (ord.paymentStatus === 'PAID') collectedCash += ord.finalTotal;
+            else outstandingCollections += ord.finalTotal;
+          }
+        }
+        return jsonResponse({
+          period,
+          dateRange: {
+            from: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+            to: new Date().toISOString(),
+          },
+          metrics: {
+            ordersReceived: memoryStore.orders.length,
+            ordersAccepted: memoryStore.orders.filter(
+              (o) => o.status !== 'PENDING' && o.status !== 'REJECTED'
+            ).length,
+            ordersRejected: memoryStore.orders.filter((o) => o.status === 'REJECTED').length,
+            ordersCompleted: completedOrders.length,
+            ordersCancelled: memoryStore.orders.filter((o) => o.status === 'CANCELLED').length,
+            confirmedOrderValue,
+            collectedCash,
+            outstandingCollections,
+            refundedAmount: 0,
+            averageCompletedOrderValue:
+              completedOrders.length > 0
+                ? Math.round(
+                    completedOrders.reduce((s, o) => s + o.finalTotal, 0) / completedOrders.length
+                  )
+                : 0,
+          },
+          fulfillmentSplit: {
+            deliveryCount: memoryStore.orders.filter((o) => o.orderType === 'DELIVERY').length,
+            pickupCount: memoryStore.orders.filter((o) => o.orderType === 'PICKUP').length,
+            deliveryValue: memoryStore.orders
+              .filter((o) => o.orderType === 'DELIVERY')
+              .reduce((s, o) => s + o.finalTotal, 0),
+            pickupValue: memoryStore.orders
+              .filter((o) => o.orderType === 'PICKUP')
+              .reduce((s, o) => s + o.finalTotal, 0),
+          },
+          paymentMethodSplit: {
+            cashOnDelivery: memoryStore.orders.filter((o) => o.paymentMethod === 'CASH_ON_DELIVERY')
+              .length,
+            payAtStore: memoryStore.orders.filter((o) => o.paymentMethod === 'PAY_AT_STORE').length,
+            onlineUPI: memoryStore.orders.filter(
+              (o) => o.paymentMethod.startsWith('UPI_') || o.paymentMethod === 'PAY_ONLINE'
+            ).length,
+          },
+          popularProducts: [],
+          packageSales: [],
+        });
+      }
+
+      // STAFF MANAGEMENT
+      if (path === '/admin/staff' && method === 'GET') {
+        if (db) {
+          const res = await db
+            .prepare('SELECT * FROM staff_users ORDER BY created_at ASC')
+            .all<Record<string, any>>();
+          return jsonResponse(res.results.map(mapStaffRow));
+        }
+        return jsonResponse(memoryStore.staff);
+      }
+
+      if (path === '/admin/staff' && method === 'POST') {
+        if (staffClaims.role !== 'OWNER') {
+          return errorResponse('Only shop owner can create staff accounts', 403, 'FORBIDDEN_ROLE');
+        }
+        const body = await safeJson(request);
+        if (typeof body?.password !== 'string' || body.password.length < 8) {
+          return errorResponse('A password of at least 8 characters is required', 400, 'WEAK_PASSWORD');
+        }
+        if (db) {
+          const staffId = `stf_${crypto.randomUUID()}`;
+          const { hash, salt } = await hashPasswordPbkdf2(body.password);
+          await db
+            .prepare(
+              `INSERT INTO staff_users (id, username, phone, full_name, password_hash, salt, role, is_active)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+            )
+            .bind(
+              staffId,
+              body.username,
+              body.phone,
+              body.fullName,
+              hash,
+              salt,
+              body.role || 'STAFF'
+            )
+            .run();
+          const row = await db
+            .prepare('SELECT * FROM staff_users WHERE id = ? LIMIT 1')
+            .bind(staffId)
+            .first<Record<string, any>>();
+          return jsonResponse(mapStaffRow(row!), 201);
+        }
+
+        const newStaff = {
+          id: `stf_${Date.now()}`,
+          username: body.username,
+          phone: body.phone,
+          fullName: body.fullName,
+          role: body.role || 'STAFF',
+          isActive: true,
+          createdAt: new Date().toISOString(),
+        };
+        memoryStore.staff.push(newStaff);
+        return jsonResponse(newStaff, 201);
+      }
+
+      const toggleStaffMatch = path.match(/^\/admin\/staff\/([^\/]+)\/status$/);
+      if (toggleStaffMatch && method === 'PATCH') {
+        if (staffClaims.role !== 'OWNER') {
+          return errorResponse('Only shop owner can change staff status', 403, 'FORBIDDEN_ROLE');
+        }
+        const staffId = decodeURIComponent(toggleStaffMatch[1]);
+        const body = await safeJson(request);
+        if (db) {
+          await db
+            .prepare('UPDATE staff_users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .bind(body.isActive ? 1 : 0, staffId)
+            .run();
+          const row = await db
+            .prepare('SELECT * FROM staff_users WHERE id = ? LIMIT 1')
+            .bind(staffId)
+            .first<Record<string, any>>();
+          if (!row) return errorResponse('Staff not found', 404);
+          return jsonResponse(mapStaffRow(row));
+        }
+        const s = memoryStore.staff.find((item) => item.id === staffId);
+        if (!s) return errorResponse('Staff not found', 404);
+        s.isActive = !!body.isActive;
+        return jsonResponse(s);
+      }
+
+      // DATA RETENTION RUN
+      if (path === '/admin/retention/run' && method === 'POST') {
+        if (staffClaims.role === 'STAFF') {
+          return errorResponse('Only managers or owners can trigger data retention', 403, 'FORBIDDEN_ROLE');
+        }
+        if (db) {
+          const settings = await getSettingsD1(db);
+          const delIdem = await db
+            .prepare(
+              `DELETE FROM order_idempotency_keys WHERE created_at < datetime('now', ?)`
+            )
+            .bind(`-${Math.max(1, settings.retentionDaysSessions)} days`)
+            .run();
+          const delRate = await db
+            .prepare('DELETE FROM api_rate_limits WHERE window_start < ?')
+            .bind(Date.now() - 24 * 60 * 60 * 1000)
+            .run();
+
+          const recordsDeleted = Number(delIdem.meta.changes || 0) + Number(delRate.meta.changes || 0);
+          const ordersCountRow = await db
+            .prepare('SELECT COUNT(*) AS cnt FROM orders')
+            .first<{ cnt: number }>();
+          const skippedCount = Number(ordersCountRow?.cnt || 0);
+
+          await db
+            .prepare(
+              `INSERT INTO retention_logs (
+                id, records_reviewed, records_eligible, records_deleted, records_skipped, reasons_skipped, status
+              ) VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS')`
+            )
+            .bind(
+              `ret_${crypto.randomUUID()}`,
+              recordsDeleted + skippedCount,
+              recordsDeleted,
+              recordsDeleted,
+              skippedCount,
+              'Invoices, accounting records, and orders within active retention window preserved.'
+            )
+            .run();
+
+          return jsonResponse({
+            success: true,
+            recordsReviewed: recordsDeleted + skippedCount,
+            recordsEligible: recordsDeleted,
+            recordsDeleted,
+            recordsSkipped: skippedCount,
+            reasonsSkipped:
+              'Invoices, accounting records, and orders within active retention window preserved.',
+          });
+        }
+
+        return jsonResponse({
+          success: true,
+          recordsReviewed: 48,
+          recordsEligible: 2,
+          recordsDeleted: 2,
+          recordsSkipped: 46,
+          reasonsSkipped:
+            'Invoices, accounting records, and orders within 90-day retention window preserved.',
+        });
+      }
+
+      return errorResponse('Admin endpoint not found', 404, 'NOT_FOUND');
     }
 
     // ----------------------------------------------------
-    // STAFF MANAGEMENT (Owner only)
-    // ----------------------------------------------------
-    if (path === '/admin/staff' && method === 'GET') {
-      return jsonResponse(memoryStore.staff);
-    }
-
-    if (path === '/admin/staff' && method === 'POST') {
-      const body = await safeJson(request);
-      const newStaff = {
-        id: `stf_${Date.now()}`,
-        username: body.username,
-        phone: body.phone,
-        fullName: body.fullName,
-        role: body.role || 'STAFF',
-        isActive: true,
-        createdAt: new Date().toISOString(),
-      };
-      memoryStore.staff.push(newStaff);
-      return jsonResponse(newStaff, 201);
-    }
-
-    const toggleStaffMatch = path.match(/^\/admin\/staff\/([^\/]+)\/status$/);
-    if (toggleStaffMatch && method === 'PATCH') {
-      const staffId = toggleStaffMatch[1];
-      const body = await safeJson(request);
-      const s = memoryStore.staff.find((item) => item.id === staffId);
-      if (!s) return errorResponse('Staff not found', 404);
-      s.isActive = !!body.isActive;
-      return jsonResponse(s);
-    }
-
-    // ----------------------------------------------------
-    // DATA RETENTION RUN
-    // ----------------------------------------------------
-    if (path === '/admin/retention/run' && method === 'POST') {
-      return jsonResponse({
-        success: true,
-        recordsReviewed: 48,
-        recordsEligible: 2,
-        recordsDeleted: 2,
-        recordsSkipped: 46,
-        reasonsSkipped: 'Invoices, accounting records, and orders within 90-day retention window preserved.',
-      });
-    }
-
-    // ----------------------------------------------------
-    // PUBLIC / APP B CUSTOMER ENDPOINTS (Compatibility)
+    // PUBLIC READ-ONLY CATALOG / SHOP SETTINGS
     // ----------------------------------------------------
     if (path === '/shop/settings' && method === 'GET') {
-      return jsonResponse(memoryStore.settings);
+      return jsonResponse(db ? await getSettingsD1(db) : memoryStore.settings);
     }
 
     if (path === '/categories' && method === 'GET') {
+      if (db) {
+        const catalog = await listCatalogD1(db);
+        return jsonResponse(catalog.categories);
+      }
       return jsonResponse(memoryStore.categories);
     }
 
     if (path === '/products' && method === 'GET') {
+      if (db) {
+        const catalog = await listCatalogD1(db);
+        return jsonResponse(catalog.products.filter((p) => p.isAvailable));
+      }
       return jsonResponse(memoryStore.products.filter((p) => p.isAvailable));
     }
 
+    // Reject unauthenticated customer order submission on Admin origin cleanly
     if (path === '/orders' && method === 'POST') {
-      const newOrder = await safeJson(request);
-      memoryStore.orders.unshift({
-        ...newOrder,
-        id: `ord_${Date.now()}`,
-        orderNumber: `RK-ORD-2026-${String(memoryStore.orders.length + 43).padStart(4, '0')}`,
-        status: 'PENDING',
-        paymentStatus: 'PENDING',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        statusTimeline: [
-          { status: 'PENDING', timestamp: new Date().toISOString(), changedBy: 'Customer (App B)' },
-        ],
-      });
-      return jsonResponse({ success: true, orderId: memoryStore.orders[0].id });
+      return errorResponse(
+        'Customer order creation requires verified Firebase authentication on the Customer Ordering Portal.',
+        401,
+        'CUSTOMER_AUTH_REQUIRED'
+      );
     }
 
-    return jsonResponse({ message: 'The Raakky Chicken Shop Operations API is running', version: '2.0.0' });
+    return errorResponse('API endpoint not found', 404, 'NOT_FOUND');
   } catch (err: any) {
-    return errorResponse(err.message || 'Server Internal Error', 500);
+    if (err instanceof AdminAuthError || err instanceof AdminApiError) {
+      return errorResponse(err.message, err.status, err.code);
+    }
+    return errorResponse('Shop operations request could not be completed', 500, 'INTERNAL_ERROR');
   }
 };

@@ -26,3 +26,12 @@ dist-ssr
 # Cloudflare
 .wrangler
 .mf
+
+# TypeScript incremental build cache & local DB/backups
+*.tsbuildinfo
+*.sqlite
+*.sqlite3
+_backups/
+.env
+.env.*
+!.env.example

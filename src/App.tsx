@@ -1,49 +1,64 @@
-import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import React, { Suspense, lazy } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { MotionConfig } from 'framer-motion';
+import { ThemeProvider } from './contexts/ThemeContext';
 import { LanguageProvider } from './contexts/LanguageContext';
+import { ConnectionProvider } from './contexts/ConnectionContext';
 import { AuthProvider } from './contexts/AuthContext';
 import { NotificationProvider } from './contexts/NotificationContext';
 import { ShopProvider } from './contexts/ShopContext';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { OrdersListSkeleton } from './components/common/LoadingSkeletons';
 
 import { AppLayout } from './components/layout/AppLayout';
 import { Login } from './pages/Login';
-import { Dashboard } from './pages/Dashboard';
-import { IncomingOrders } from './pages/IncomingOrders';
-import { BillsInvoices } from './pages/BillsInvoices';
-import { ProductsPackages } from './pages/ProductsPackages';
-import { Reports } from './pages/Reports';
-import { Settings } from './pages/Settings';
-import { NotFound } from './pages/NotFound';
+import { OrdersPage } from './pages/OrdersPage';
+
+const OrderDetailPage = lazy(() =>
+  import('./pages/OrderDetailPage').then((m) => ({ default: m.OrderDetailPage }))
+);
+const HistoryPage = lazy(() =>
+  import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const NotFound = lazy(() => import('./pages/NotFound').then((m) => ({ default: m.NotFound })));
 
 export const App: React.FC = () => {
   return (
     <ErrorBoundary>
-      <LanguageProvider>
-        <AuthProvider>
-          <NotificationProvider>
-            <ShopProvider>
-              <BrowserRouter>
-                <Routes>
-                  {/* Public Staff Login */}
-                  <Route path="/login" element={<Login />} />
+      <MotionConfig reducedMotion="user">
+        <ThemeProvider>
+          <LanguageProvider>
+            <ConnectionProvider>
+              <AuthProvider>
+                <NotificationProvider>
+                  <ShopProvider>
+                    <BrowserRouter>
+                      <Suspense fallback={<OrdersListSkeleton count={3} />}>
+                        <Routes>
+                          <Route path="/login" element={<Login />} />
 
-                  {/* Protected Operational Routes */}
-                  <Route element={<AppLayout />}>
-                    <Route index element={<Dashboard />} />
-                    <Route path="orders" element={<IncomingOrders />} />
-                    <Route path="invoices" element={<BillsInvoices />} />
-                    <Route path="products" element={<ProductsPackages />} />
-                    <Route path="reports" element={<Reports />} />
-                    <Route path="settings" element={<Settings />} />
-                    <Route path="*" element={<NotFound />} />
-                  </Route>
-                </Routes>
-              </BrowserRouter>
-            </ShopProvider>
-          </NotificationProvider>
-        </AuthProvider>
-      </LanguageProvider>
+                          <Route element={<AppLayout />}>
+                            <Route index element={<Navigate to="/orders" replace />} />
+                            <Route path="orders" element={<OrdersPage />} />
+                            <Route path="orders/:id" element={<OrderDetailPage />} />
+                            <Route path="history" element={<HistoryPage />} />
+                            <Route path="settings" element={<SettingsPage />} />
+                            <Route path="dashboard" element={<Navigate to="/orders" replace />} />
+                            <Route path="*" element={<NotFound />} />
+                          </Route>
+                        </Routes>
+                      </Suspense>
+                    </BrowserRouter>
+                  </ShopProvider>
+                </NotificationProvider>
+              </AuthProvider>
+            </ConnectionProvider>
+          </LanguageProvider>
+        </ThemeProvider>
+      </MotionConfig>
     </ErrorBoundary>
   );
 };

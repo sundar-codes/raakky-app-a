@@ -1,55 +1,73 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, ShoppingBag, Receipt, UtensilsCrossed, Settings } from 'lucide-react';
+import { motion } from 'framer-motion';
+import { History, Settings, ShoppingBag } from 'lucide-react';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useShop } from '../../contexts/ShopContext';
 
-interface MobileNavProps {
-  onOpenMoreMenu: () => void;
-}
-
-export const MobileNav: React.FC<MobileNavProps> = () => {
+export const MobileNav: React.FC = () => {
   const { t } = useLanguage();
   const { pendingOrderCount } = useShop();
 
-  const links = [
-    { to: '/', label: t.navDashboard, icon: LayoutDashboard },
-    { to: '/orders', label: t.navIncomingOrders, icon: ShoppingBag, badge: pendingOrderCount },
-    { to: '/invoices', label: t.navBillsInvoices, icon: Receipt },
-    { to: '/products', label: t.navProductsPackages, icon: UtensilsCrossed },
-    { to: '/settings', label: t.navSettings, icon: Settings },
+  const items = [
+    {
+      to: '/orders',
+      label: t.navOrders,
+      icon: ShoppingBag,
+      badge: pendingOrderCount > 0 ? pendingOrderCount : null,
+    },
+    {
+      to: '/history',
+      label: t.navHistory,
+      icon: History,
+      badge: null,
+    },
+    {
+      to: '/settings',
+      label: t.navSettings,
+      icon: Settings,
+      badge: null,
+    },
   ];
 
   return (
     <nav
-      aria-label="Mobile Navigation"
-      className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-neutral-200 shadow-lg pb-safe"
+      aria-label="Mobile Bottom Navigation"
+      className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-surface-card/95 backdrop-blur-md border-t border-line shadow-nav-bottom pb-safe"
     >
-      <div className="grid grid-cols-5 h-16">
-        {links.map((link) => {
-          const Icon = link.icon;
+      <div className="grid grid-cols-3 h-16 max-w-md mx-auto">
+        {items.map((item) => {
+          const Icon = item.icon;
           return (
             <NavLink
-              key={link.to}
-              to={link.to}
-              end={link.to === '/'}
+              key={item.to}
+              to={item.to}
               className={({ isActive }) =>
-                `flex flex-col items-center justify-center relative py-1 text-xs font-semibold transition ${
-                  isActive ? 'text-raakky-red' : 'text-neutral-500 hover:text-neutral-900'
+                `relative flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition ${
+                  isActive ? 'text-raakky-red' : 'text-ink-muted hover:text-ink-primary'
                 }`
               }
             >
-              <div className="relative">
-                <Icon className="w-5 h-5 mb-0.5" />
-                {link.badge && link.badge > 0 ? (
-                  <span className="absolute -top-1.5 -right-2.5 flex items-center justify-center min-w-4 h-4 px-1 bg-raakky-red text-white text-[10px] font-black rounded-full animate-pulse shadow-sm">
-                    {link.badge}
-                  </span>
-                ) : null}
-              </div>
-              <span className="text-[10px] truncate max-w-[64px] font-sans">
-                {link.label}
-              </span>
+              {({ isActive }) => (
+                <>
+                  {isActive && (
+                    <motion.span
+                      layoutId="mobile-nav-indicator"
+                      transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                      className="absolute top-0 w-10 h-0.5 rounded-full bg-raakky-red"
+                    />
+                  )}
+                  <div className="relative">
+                    <Icon className="w-5 h-5" />
+                    {item.badge !== null && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-4 h-4 px-1 rounded-full bg-raakky-red text-white text-[10px] font-extrabold flex items-center justify-center">
+                        {item.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] leading-none mt-0.5">{item.label}</span>
+                </>
+              )}
             </NavLink>
           );
         })}
