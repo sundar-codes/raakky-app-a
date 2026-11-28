@@ -1,11 +1,12 @@
 import React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { BellRing, PauseCircle, PlayCircle, Volume2, VolumeX, X } from 'lucide-react';
+import { BellRing, Download, PauseCircle, PlayCircle, Volume2, VolumeX, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useNotification } from '../../contexts/NotificationContext';
 import { useShop } from '../../contexts/ShopContext';
 import { useConnection } from '../../contexts/ConnectionContext';
+import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { BrandLogo } from '../common/BrandLogo';
 import { ConnectionBadge } from '../common/ConnectionBadge';
 
@@ -14,8 +15,17 @@ export const Header: React.FC = () => {
   const { prefs, updatePrefs } = useNotification();
   const { settings, pendingOrderCount, latestIncomingAlert, dismissIncomingAlert, togglePause } = useShop();
   const { isOffline } = useConnection();
+  const { isInstallable, isInstalled, promptInstall } = usePWAInstall();
   const navigate = useNavigate();
   const location = useLocation();
+
+  const handleInstallAction = async () => {
+    if (isInstallable) {
+      const outcome = await promptInstall();
+      if (outcome !== 'unavailable') return;
+    }
+    navigate('/install');
+  };
 
   const handleQuickPauseToggle = () => {
     if (!settings || isOffline) return;
@@ -82,6 +92,24 @@ export const Header: React.FC = () => {
             )}
 
             <ConnectionBadge />
+
+            {!isInstalled && (
+              <button
+                type="button"
+                onClick={handleInstallAction}
+                title={language === 'ta' ? 'செயலியை நிறுவு' : 'Install The Raakky Chicken App'}
+                aria-label={language === 'ta' ? 'செயலியை நிறுவு' : 'Install App'}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-white/10 border border-white/15 text-white hover:bg-white/20 transition"
+              >
+                <Download className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="hidden sm:inline">
+                  {language === 'ta' ? 'நிறுவு' : 'Install App'}
+                </span>
+                <span className="sm:hidden">
+                  {language === 'ta' ? 'நிறுவு' : 'Install'}
+                </span>
+              </button>
+            )}
 
             <button
               type="button"

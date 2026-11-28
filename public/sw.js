@@ -1,5 +1,5 @@
 // The Raakky Chicken App A - Shop Operations Service Worker
-const CACHE_NAME = 'raakky-ops-shell-v3';
+const CACHE_NAME = 'raakky-ops-shell-v4';
 const CORE_SHELL = [
   '/',
   '/index.html',

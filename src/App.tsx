@@ -23,6 +23,9 @@ const HistoryPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
+const InstallApp = lazy(() =>
+  import('./pages/InstallApp').then((m) => ({ default: m.InstallApp }))
+);
 const NotFound = lazy(() => import('./pages/NotFound').then((m) => ({ default: m.NotFound })));
 
 export const App: React.FC = () => {
@@ -39,6 +42,8 @@ export const App: React.FC = () => {
                       <Suspense fallback={<OrdersListSkeleton count={3} />}>
                         <Routes>
                           <Route path="/login" element={<Login />} />
+                          <Route path="/install" element={<InstallApp />} />
+                          <Route path="/download" element={<InstallApp />} />
 
                           <Route element={<AppLayout />}>
                             <Route index element={<Navigate to="/orders" replace />} />
