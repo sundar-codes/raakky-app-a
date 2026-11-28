@@ -33,6 +33,7 @@ import { offlineCache } from '../services/offlineCache';
 import { DeviceSession, ShopSettings } from '../types';
 import { BrandLogo } from '../components/common/BrandLogo';
 import { ConnectionBadge } from '../components/common/ConnectionBadge';
+import { InstallAppCard } from '../components/common/InstallAppCard';
 import { formatRelativeTime } from '../utils/orderUi';
 
 type SettingsSectionKey = 'shop' | 'account' | 'notifications' | 'app';
@@ -949,6 +950,10 @@ export const SettingsPage: React.FC = () => {
                     <span>Sync Now</span>
                   </button>
                 </div>
+              </div>
+
+              <div className="mt-4">
+                <InstallAppCard />
               </div>
             </motion.div>
           )}

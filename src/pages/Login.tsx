@@ -8,6 +8,7 @@ import { useConnection } from '../contexts/ConnectionContext';
 import { api } from '../services/api';
 import { BrandLogo } from '../components/common/BrandLogo';
 import { ConnectionBadge } from '../components/common/ConnectionBadge';
+import { InstallAppCard } from '../components/common/InstallAppCard';
 
 export const Login: React.FC = () => {
   const navigate = useNavigate();
@@ -182,6 +183,8 @@ export const Login: React.FC = () => {
           </button>
         </form>
       </motion.div>
+
+      <InstallAppCard compact />
 
       <div className="text-center text-xs text-ink-muted">
         The Raakky Chicken · Press Colony, Coimbatore

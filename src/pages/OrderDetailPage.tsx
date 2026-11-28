@@ -475,7 +475,7 @@ export const OrderDetailPage: React.FC = () => {
                     {t.storePickup}
                   </span>
                   <p className="font-semibold text-ink-primary">
-                    Raakky Chicken Counter · 81, Thiruvalluvar Nagar, Press Colony
+                    The Raakky Chicken Counter · 81, Thiruvalluvar Nagar, Press Colony
                   </p>
                   {order.estimatedTime && (
                     <p className="text-xs text-ink-muted mt-0.5">Est. prep time: {order.estimatedTime}</p>

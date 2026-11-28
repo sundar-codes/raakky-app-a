@@ -1,6 +1,6 @@
 export const en = {
   // Brand & App Identity
-  brandName: 'Raakky Chicken',
+  brandName: 'The Raakky Chicken',
   fullBrandName: 'The Raakky Chicken',
   appTitle: 'Shop Operations',
   tagline: 'Online Order Management',
