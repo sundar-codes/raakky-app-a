@@ -1341,43 +1341,191 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
           return errorResponse('Only managers or owners can create products', 403, 'FORBIDDEN_ROLE');
         }
         const body = await safeJson(request);
-        if (db) {
-          const prodId = `prod-${Date.now()}`;
-          const slug =
-            body.slug ||
-            String(body.nameEn || prodId)
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-');
-          await db
-            .prepare(
-              `INSERT INTO products (
-                id, category_id, slug, name_en, name_ta, short_desc_en, short_desc_ta,
-                description_en, description_ta, image_url, is_available, is_featured, is_popular,
-                allow_skin_selection, supported_cuts, display_order
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              prodId,
-              body.categoryId || 'cat-curry',
-              slug,
-              body.nameEn,
-              body.nameTa || body.nameEn,
-              body.shortDescEn || '',
-              body.shortDescTa || '',
-              body.descriptionEn || '',
-              body.descriptionTa || '',
-              body.imageUrl || '/images/products/chicken-curry-cut.jpg',
-              body.isAvailable !== false ? 1 : 0,
-              body.isFeatured ? 1 : 0,
-              body.isPopular ? 1 : 0,
-              body.allowSkinSelection ? 1 : 0,
-              JSON.stringify(body.supportedCuts || ['curry_medium', 'curry_small']),
-              Number(body.displayOrder ?? 20)
-            )
-            .run();
+        const nameEn = typeof body?.nameEn === 'string' ? body.nameEn.trim() : '';
+        if (nameEn.length < 2 || nameEn.length > 120) {
+          return errorResponse('Product name (English) must be between 2 and 120 characters.', 400, 'INVALID_PRODUCT_NAME');
+        }
+        const nameTaRaw = typeof body?.nameTa === 'string' ? body.nameTa.trim() : '';
+        const nameTa = nameTaRaw || nameEn;
+        const categoryId = typeof body?.categoryId === 'string' ? body.categoryId.trim() : '';
+        if (!categoryId) {
+          return errorResponse('Please select a valid product category.', 400, 'INVALID_CATEGORY');
+        }
 
-          if (Array.isArray(body.variants)) {
-            for (const v of body.variants) {
+        const rawSlug = typeof body?.slug === 'string' && body.slug.trim() ? body.slug.trim() : nameEn;
+        const slug = rawSlug
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 80);
+        if (!slug) {
+          return errorResponse('Product slug could not be generated.', 400, 'INVALID_SLUG');
+        }
+
+        if (!Array.isArray(body?.variants) || body.variants.length === 0 || body.variants.length > 10) {
+          return errorResponse('At least one weight & price variant is required (max 10).', 400, 'INVALID_VARIANTS');
+        }
+
+        const seenWeights = new Set<number>();
+        const cleanVariants: Array<{
+          weightGrams: number;
+          weightLabelEn: string;
+          weightLabelTa: string;
+          price: number;
+          originalPrice: number | null;
+          isAvailable: boolean;
+          stockCount: number;
+          lowStockThreshold: number;
+        }> = [];
+
+        for (const rawVar of body.variants) {
+          const weightGrams = Number(rawVar?.weightGrams);
+          if (!Number.isInteger(weightGrams) || weightGrams < 50 || weightGrams > 25000) {
+            return errorResponse('Variant weight must be between 50g and 25,000g.', 400, 'INVALID_VARIANT');
+          }
+          if (seenWeights.has(weightGrams)) {
+            return errorResponse(`Duplicate weight variant (${weightGrams}g) is not allowed.`, 400, 'DUPLICATE_VARIANT');
+          }
+          seenWeights.add(weightGrams);
+
+          const price = Number(rawVar?.price);
+          if (!Number.isFinite(price) || price <= 0 || price > 50000) {
+            return errorResponse('Every variant price must be between ₹1 and ₹50,000.', 400, 'INVALID_PRICE');
+          }
+          const roundedPrice = Math.round(price * 100) / 100;
+
+          const stockCount = rawVar?.stockCount !== undefined ? Number(rawVar.stockCount) : 30;
+          if (!Number.isInteger(stockCount) || stockCount < 0 || stockCount > 10000) {
+            return errorResponse('Stock count must be a non-negative integer.', 400, 'INVALID_STOCK');
+          }
+
+          const defaultWeightEn = weightGrams >= 1000 && weightGrams % 1000 === 0
+            ? `${weightGrams / 1000} kg`
+            : `${weightGrams}g`;
+          const defaultWeightTa = weightGrams >= 1000 && weightGrams % 1000 === 0
+            ? `${weightGrams / 1000} கிலோ`
+            : `${weightGrams} கிராம்`;
+
+          const weightLabelEn =
+            typeof rawVar?.weightLabelEn === 'string' && rawVar.weightLabelEn.trim()
+              ? rawVar.weightLabelEn.trim().slice(0, 60)
+              : defaultWeightEn;
+          const weightLabelTa =
+            typeof rawVar?.weightLabelTa === 'string' && rawVar.weightLabelTa.trim()
+              ? rawVar.weightLabelTa.trim().slice(0, 60)
+              : defaultWeightTa;
+
+          cleanVariants.push({
+            weightGrams,
+            weightLabelEn,
+            weightLabelTa,
+            price: roundedPrice,
+            originalPrice:
+              rawVar?.originalPrice != null && Number.isFinite(Number(rawVar.originalPrice)) && Number(rawVar.originalPrice) > 0
+                ? Math.round(Number(rawVar.originalPrice) * 100) / 100
+                : null,
+            isAvailable: rawVar?.isAvailable !== false,
+            stockCount,
+            lowStockThreshold:
+              rawVar?.lowStockThreshold !== undefined && Number.isInteger(Number(rawVar.lowStockThreshold))
+                ? Math.max(0, Number(rawVar.lowStockThreshold))
+                : 5,
+          });
+        }
+
+        const rawCuts = Array.isArray(body?.supportedCuts)
+          ? body.supportedCuts.map((c: unknown) => String(c).trim()).filter(Boolean)
+          : typeof body?.supportedCuts === 'string'
+            ? body.supportedCuts.split(',').map((c: string) => c.trim()).filter(Boolean)
+            : ['curry_medium', 'curry_small'];
+        const supportedCutsList = rawCuts.length > 0 ? rawCuts : ['curry_medium', 'curry_small'];
+        const supportedCutsCsv = supportedCutsList.join(',');
+
+        const imageUrlRaw = typeof body?.imageUrl === 'string' ? body.imageUrl.trim() : '';
+        const safeImageUrl =
+          imageUrlRaw && (/^\/images\//.test(imageUrlRaw) || /^https:\/\//i.test(imageUrlRaw))
+            ? imageUrlRaw
+            : '/images/products/chicken-curry-cut.jpg';
+
+        const aliasSet = new Set<string>([
+          nameEn.toLowerCase(),
+          ...nameEn.toLowerCase().split(/\s+/).filter((w: string) => w.length > 2),
+        ]);
+        if (Array.isArray(body?.searchAliases)) {
+          for (const a of body.searchAliases) {
+            const s = String(a || '').trim().toLowerCase();
+            if (s) aliasSet.add(s);
+          }
+        }
+        const searchAliasesJson = JSON.stringify(Array.from(aliasSet));
+
+        if (db) {
+          const catRow = await db
+            .prepare("SELECT id FROM categories WHERE id = ? AND slug NOT LIKE '%-legacy' LIMIT 1")
+            .bind(categoryId)
+            .first<{ id: string }>();
+          if (!catRow) {
+            return errorResponse('Selected category does not exist.', 400, 'INVALID_CATEGORY');
+          }
+
+          const duplicateRow = await db
+            .prepare(
+              `SELECT id, name_en FROM products
+               WHERE (LOWER(name_en) = LOWER(?) OR slug = ?)
+                 AND slug NOT LIKE '%-legacy'
+               LIMIT 1`
+            )
+            .bind(nameEn, slug)
+            .first<{ id: string; name_en: string }>();
+          if (duplicateRow) {
+            return errorResponse(
+              `A product named "${duplicateRow.name_en}" already exists in the catalogue.`,
+              409,
+              'DUPLICATE_PRODUCT'
+            );
+          }
+
+          const maxOrderRow = await db
+            .prepare("SELECT COALESCE(MAX(display_order), 0) AS max_ord FROM products WHERE slug NOT LIKE '%-legacy'")
+            .first<{ max_ord: number }>();
+          const displayOrder =
+            body?.displayOrder !== undefined && Number.isInteger(Number(body.displayOrder))
+              ? Number(body.displayOrder)
+              : Number(maxOrderRow?.max_ord || 0) + 1;
+
+          const prodId = `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          try {
+            await db
+              .prepare(
+                `INSERT INTO products (
+                  id, category_id, slug, name_en, name_ta, short_desc_en, short_desc_ta,
+                  description_en, description_ta, image_url, is_available, is_featured, is_popular,
+                  allow_skin_selection, default_skin_type, supported_cuts, display_order, search_aliases_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .bind(
+                prodId,
+                categoryId,
+                slug,
+                nameEn,
+                nameTa,
+                typeof body?.shortDescEn === 'string' ? body.shortDescEn.trim() : '',
+                typeof body?.shortDescTa === 'string' ? body.shortDescTa.trim() : '',
+                typeof body?.descriptionEn === 'string' ? body.descriptionEn.trim() : '',
+                typeof body?.descriptionTa === 'string' ? body.descriptionTa.trim() : '',
+                safeImageUrl,
+                body?.isAvailable !== false ? 1 : 0,
+                body?.isFeatured ? 1 : 0,
+                body?.isPopular ? 1 : 0,
+                body?.allowSkinSelection ? 1 : 0,
+                body?.allowSkinSelection ? 'skin_off' : null,
+                supportedCutsCsv,
+                displayOrder,
+                searchAliasesJson
+              )
+              .run();
+
+            for (const v of cleanVariants) {
               await db
                 .prepare(
                   `INSERT INTO product_variants (
@@ -1386,46 +1534,78 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
                 )
                 .bind(
-                  v.id || `var-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  `var-${Date.now()}-${v.weightGrams}-${Math.random().toString(36).slice(2, 6)}`,
                   prodId,
-                  Number(v.weightGrams || 500),
-                  v.weightLabelEn || '500g',
-                  v.weightLabelTa || '500 கிராம்',
-                  Number(v.price),
-                  v.originalPrice != null ? Number(v.originalPrice) : null,
-                  v.isAvailable !== false ? 1 : 0,
-                  Number(v.stockCount ?? 30),
-                  Number(v.lowStockThreshold ?? 5)
+                  v.weightGrams,
+                  v.weightLabelEn,
+                  v.weightLabelTa,
+                  v.price,
+                  v.originalPrice,
+                  v.isAvailable ? 1 : 0,
+                  v.stockCount,
+                  v.lowStockThreshold
                 )
                 .run();
             }
+          } catch (err: any) {
+            if (String(err?.message || '').includes('UNIQUE')) {
+              return errorResponse('Duplicate product detected.', 409, 'DUPLICATE_PRODUCT');
+            }
+            throw err;
           }
 
+          await logAuditD1(db, staffClaims, 'CREATE_PRODUCT', 'products', prodId, {
+            nameEn,
+            categoryId,
+            variantCount: cleanVariants.length,
+          });
           const catalog = await listCatalogD1(db);
           return jsonResponse(catalog.products.find((p) => p.id === prodId), 201);
         }
 
+        const memDup = memoryStore.products.find(
+          (p) => p.nameEn.toLowerCase() === nameEn.toLowerCase() || p.slug === slug
+        );
+        if (memDup) {
+          return errorResponse(`A product named "${memDup.nameEn}" already exists.`, 409, 'DUPLICATE_PRODUCT');
+        }
+        const memCat = memoryStore.categories.find((c) => c.id === categoryId);
+        if (!memCat) {
+          return errorResponse('Selected category does not exist.', 400, 'INVALID_CATEGORY');
+        }
+        const prodId = `prod_${Date.now()}`;
         const newProd = {
-          id: `prod_${Date.now()}`,
-          slug: body.slug || body.nameEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-          nameEn: body.nameEn,
-          nameTa: body.nameTa,
-          categoryId: body.categoryId || 'cat_curry_fry',
-          categoryNameEn: body.categoryNameEn || 'Curry & Fry Cuts',
-          categoryNameTa: body.categoryNameTa || 'குழம்பு & வறுவல்',
-          shortDescEn: body.shortDescEn || '',
-          shortDescTa: body.shortDescTa || '',
-          descriptionEn: body.descriptionEn || '',
-          descriptionTa: body.descriptionTa || '',
-          imageUrl: body.imageUrl || '/images/products/chicken-curry-cut.jpg',
-          isAvailable: body.isAvailable !== false,
-          isFeatured: !!body.isFeatured,
-          isPopular: !!body.isPopular,
-          allowSkinSelection: !!body.allowSkinSelection,
-          supportedCuts: body.supportedCuts || ['curry_medium', 'curry_small'],
+          id: prodId,
+          slug,
+          nameEn,
+          nameTa,
+          categoryId: memCat.id,
+          categoryNameEn: memCat.nameEn,
+          categoryNameTa: memCat.nameTa,
+          shortDescEn: typeof body?.shortDescEn === 'string' ? body.shortDescEn.trim() : '',
+          shortDescTa: typeof body?.shortDescTa === 'string' ? body.shortDescTa.trim() : '',
+          descriptionEn: typeof body?.descriptionEn === 'string' ? body.descriptionEn.trim() : '',
+          descriptionTa: typeof body?.descriptionTa === 'string' ? body.descriptionTa.trim() : '',
+          imageUrl: safeImageUrl,
+          isAvailable: body?.isAvailable !== false,
+          isFeatured: !!body?.isFeatured,
+          isPopular: !!body?.isPopular,
+          allowSkinSelection: !!body?.allowSkinSelection,
+          supportedCuts: supportedCutsList,
           displayOrder: memoryStore.products.length + 1,
-          variants: body.variants || [],
+          variants: cleanVariants.map((v) => ({
+            id: `var_${Date.now()}_${v.weightGrams}`,
+            productId: prodId,
+            weightGrams: v.weightGrams,
+            weightLabelEn: v.weightLabelEn,
+            weightLabelTa: v.weightLabelTa,
+            price: v.price,
+            isAvailable: v.isAvailable,
+            stockCount: v.stockCount,
+            lowStockThreshold: v.lowStockThreshold,
+          })),
           createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
         };
         memoryStore.products.push(newProd);
         return jsonResponse(newProd, 201);
@@ -1433,6 +1613,9 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
 
       const toggleAvailabilityMatch = path.match(/^\/admin\/products\/([^\/]+)\/availability$/);
       if (toggleAvailabilityMatch && (method === 'PATCH' || method === 'PUT')) {
+        if (staffClaims.role === 'STAFF') {
+          return errorResponse('Only managers or owners can update product availability', 403, 'FORBIDDEN_ROLE');
+        }
         const prodId = decodeURIComponent(toggleAvailabilityMatch[1]);
         const body = await safeJson(request);
         if (db) {
@@ -1448,6 +1631,7 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
         const p = memoryStore.products.find((item) => item.id === prodId);
         if (!p) return errorResponse('Product not found', 404);
         p.isAvailable = !!body.isAvailable;
+        (p as any).updatedAt = new Date().toISOString();
         return jsonResponse(p);
       }
 
@@ -1506,8 +1690,35 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
         const variantId = decodeURIComponent(rawVariantId);
         const body = await safeJson(request);
 
-        if (body.price !== undefined && staffClaims.role === 'STAFF') {
-          return errorResponse('Staff cannot modify catalogue prices', 403, 'FORBIDDEN_ROLE');
+        if (staffClaims.role === 'STAFF') {
+          return errorResponse('Only managers or owners can modify catalogue prices or availability', 403, 'FORBIDDEN_ROLE');
+        }
+
+        let validatedPrice: number | undefined;
+        if (body.price !== undefined) {
+          const parsed = Number(body.price);
+          if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 50000) {
+            return errorResponse('Price must be a valid amount between ₹1 and ₹50,000.', 400, 'INVALID_PRICE');
+          }
+          validatedPrice = Math.round(parsed * 100) / 100;
+        }
+
+        let validatedStock: number | undefined;
+        if (body.stockCount !== undefined) {
+          const parsedStock = Number(body.stockCount);
+          if (!Number.isInteger(parsedStock) || parsedStock < 0 || parsedStock > 10000) {
+            return errorResponse('Stock count must be a non-negative integer.', 400, 'INVALID_STOCK');
+          }
+          validatedStock = parsedStock;
+        }
+
+        let validatedLowThreshold: number | undefined;
+        if (body.lowStockThreshold !== undefined) {
+          const parsedLow = Number(body.lowStockThreshold);
+          if (!Number.isInteger(parsedLow) || parsedLow < 0 || parsedLow > 5000) {
+            return errorResponse('Low stock threshold must be a non-negative integer.', 400, 'INVALID_THRESHOLD');
+          }
+          validatedLowThreshold = parsedLow;
         }
 
         if (db) {
@@ -1524,22 +1735,30 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
                WHERE id = ? AND product_id = ?`
             )
             .bind(
-              body.price !== undefined ? Number(body.price) : Number(varRow.price),
-              body.stockCount !== undefined ? Number(body.stockCount) : Number(varRow.stock_count),
+              validatedPrice !== undefined ? validatedPrice : Number(varRow.price),
+              validatedStock !== undefined ? validatedStock : Number(varRow.stock_count),
               body.isAvailable !== undefined
                 ? body.isAvailable
                   ? 1
                   : 0
                 : Number(varRow.is_available),
-              body.lowStockThreshold !== undefined
-                ? Number(body.lowStockThreshold)
+              validatedLowThreshold !== undefined
+                ? validatedLowThreshold
                 : Number(varRow.low_stock_threshold),
               variantId,
               prodId
             )
             .run();
 
-          await logAuditD1(db, staffClaims, 'UPDATE_VARIANT', 'product_variants', variantId, body);
+          await db
+            .prepare('UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .bind(prodId)
+            .run();
+
+          await logAuditD1(db, staffClaims, 'UPDATE_VARIANT', 'product_variants', variantId, {
+            previousPrice: Number(varRow.price),
+            ...body,
+          });
           const catalogAfter = await listCatalogD1(db);
           return jsonResponse(catalogAfter.products.find((p) => p.id === prodId));
         }
@@ -1548,10 +1767,11 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
         if (!prod) return errorResponse('Product not found', 404);
         const v = prod.variants.find((item) => item.id === variantId);
         if (!v) return errorResponse('Variant not found', 404);
-        if (body.price !== undefined) v.price = Number(body.price);
-        if (body.stockCount !== undefined) v.stockCount = Number(body.stockCount);
+        if (validatedPrice !== undefined) v.price = validatedPrice;
+        if (validatedStock !== undefined) v.stockCount = validatedStock;
         if (body.isAvailable !== undefined) v.isAvailable = !!body.isAvailable;
-        if (body.lowStockThreshold !== undefined) v.lowStockThreshold = Number(body.lowStockThreshold);
+        if (validatedLowThreshold !== undefined) v.lowStockThreshold = validatedLowThreshold;
+        (prod as any).updatedAt = new Date().toISOString();
         return jsonResponse(prod);
       }
 

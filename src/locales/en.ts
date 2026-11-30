@@ -119,6 +119,7 @@ export const en = {
   // Settings Module
   settingsHeading: 'Settings',
   shopInformation: 'Shop Information',
+  priceManagement: 'Price Management',
   accountAndSecurity: 'Account & Security',
   notificationsSection: 'Notifications',
   appPreferences: 'Application Preferences',

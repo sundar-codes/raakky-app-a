@@ -518,6 +518,110 @@ test('Shop settings updates persist cleanly across requests and production fails
   assert.strictEqual(noDbRes.data.code, 'DB_UNAVAILABLE');
 });
 
+test('Price management validates prices, blocks unauthorized/staff edits, prevents duplicates, and preserves order snapshots', async () => {
+  const { d1, sqlite } = createTestD1Database();
+  const seeded = await seedAppBOrder(sqlite);
+
+  const loginRes = await apiCall(d1, '/api/admin/auth/login', {
+    method: 'POST',
+    body: { username: 'raakky', password: 'raakky2026', deviceId: 'dev_pricing' },
+  });
+  assert.strictEqual(loginRes.status, 200);
+  const ownerToken = loginRes.data.token;
+
+  // 1. Unauthenticated access must fail with 401
+  const unauthRes = await apiCall(d1, `/api/admin/products/${seeded.variant.product_id}/variants/${seeded.variant.variant_id}`, {
+    method: 'PATCH',
+    body: { price: 999 },
+  });
+  assert.strictEqual(unauthRes.status, 401);
+
+  // 2. Staff role (non-manager/owner) must be forbidden from price edits and product creation
+  const { signAdminJwt } = await import('../functions/_lib/authJwt.ts');
+  const staffToken = await signAdminJwt(
+    { id: 'stf_helper', username: 'helper', fullName: 'Helper', role: 'STAFF' },
+    TEST_ENV_BASE
+  );
+  const staffPriceRes = await apiCall(d1, `/api/admin/products/${seeded.variant.product_id}/variants/${seeded.variant.variant_id}`, {
+    method: 'PATCH',
+    token: staffToken,
+    body: { price: 195 },
+  });
+  assert.strictEqual(staffPriceRes.status, 403);
+  const staffCreateRes = await apiCall(d1, '/api/admin/products', {
+    method: 'POST',
+    token: staffToken,
+    body: {
+      nameEn: 'Unauthorized Cut',
+      categoryId: 'cat-boneless',
+      variants: [{ weightGrams: 500, weightLabelEn: '500g', price: 180 }],
+    },
+  });
+  assert.strictEqual(staffCreateRes.status, 403);
+
+  // 3. Invalid prices rejected with 400
+  for (const badPrice of [0, -10, 'abc', 99999]) {
+    const badRes = await apiCall(d1, `/api/admin/products/${seeded.variant.product_id}/variants/${seeded.variant.variant_id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { price: badPrice },
+    });
+    assert.strictEqual(badRes.status, 400);
+    assert.strictEqual(badRes.data.code, 'INVALID_PRICE');
+  }
+
+  // 4. Valid price edit updates product variant, updatedAt, and public /api/products without altering prior orders
+  const newPrice = seeded.variant.price + 25;
+  const patchRes = await apiCall(d1, `/api/admin/products/${seeded.variant.product_id}/variants/${seeded.variant.variant_id}`, {
+    method: 'PATCH',
+    token: ownerToken,
+    body: { price: newPrice },
+  });
+  assert.strictEqual(patchRes.status, 200);
+  const updatedVar = patchRes.data.variants.find((v) => v.id === seeded.variant.variant_id);
+  assert.strictEqual(updatedVar.price, newPrice);
+  assert.ok(patchRes.data.updatedAt, 'updatedAt timestamp must be returned');
+
+  const pastOrder = await apiCall(d1, `/api/admin/orders/${seeded.orderId}`, { token: ownerToken });
+  assert.strictEqual(pastOrder.status, 200);
+  assert.strictEqual(pastOrder.data.items[0].unitPrice, seeded.variant.price, 'Historical order item snapshot must stay unchanged');
+
+  // 5. Create new product and reject duplicate product creation
+  const createPayload = {
+    nameEn: 'Broiler Strip Fillets',
+    nameTa: 'பிராய்லர் ஸ்ட்ரிப் ஃபில்லட்',
+    categoryId: 'cat-boneless',
+    imageUrl: '/images/products/chicken-breast-fillet.jpg',
+    supportedCuts: ['boneless_cubes', 'standard_cut'],
+    variants: [
+      { weightGrams: 250, weightLabelEn: '250g', weightLabelTa: '250 கிராம்', price: 95, stockCount: 20 },
+      { weightGrams: 500, weightLabelEn: '500g', weightLabelTa: '500 கிராம்', price: 185, stockCount: 15 },
+    ],
+  };
+  const createRes = await apiCall(d1, '/api/admin/products', {
+    method: 'POST',
+    token: ownerToken,
+    body: createPayload,
+  });
+  assert.strictEqual(createRes.status, 201);
+  assert.strictEqual(createRes.data.nameEn, 'Broiler Strip Fillets');
+  assert.strictEqual(createRes.data.variants.length, 2);
+
+  const dupRes = await apiCall(d1, '/api/admin/products', {
+    method: 'POST',
+    token: ownerToken,
+    body: createPayload,
+  });
+  assert.strictEqual(dupRes.status, 409);
+  assert.strictEqual(dupRes.data.code, 'DUPLICATE_PRODUCT');
+
+  const publicProds = await apiCall(d1, '/api/products');
+  assert.strictEqual(publicProds.status, 200);
+  const matchedNew = publicProds.data.find((p) => p.id === createRes.data.id);
+  assert.ok(matchedNew, 'Newly created product must appear in public /api/products');
+  assert.strictEqual(matchedNew.variants[1].price, 185);
+});
+
 let passed = 0;
 let failed = 0;
 

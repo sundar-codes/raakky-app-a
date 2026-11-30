@@ -709,6 +709,7 @@ export async function listCatalogD1(db: D1Database) {
       displayOrder: Number(p.display_order ?? 0),
       variants: variantsByProduct.get(String(p.id)) || [],
       createdAt: String(p.created_at),
+      updatedAt: p.updated_at ? String(p.updated_at) : String(p.created_at),
     };
   });
 

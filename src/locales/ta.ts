@@ -121,6 +121,7 @@ export const ta: typeof en = {
   // Settings Module
   settingsHeading: 'அமைப்புகள்',
   shopInformation: 'கடை விவரம்',
+  priceManagement: 'விலை மேலாண்மை',
   accountAndSecurity: 'கணக்கு & பாதுகாப்பு',
   notificationsSection: 'அறிவிப்புகள்',
   appPreferences: 'செயலி விருப்பங்கள்',

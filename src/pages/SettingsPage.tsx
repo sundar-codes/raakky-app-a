@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import {
   Bell,
   CheckCircle2,
+  IndianRupee,
   KeyRound,
   Languages,
   LogOut,
@@ -34,9 +35,10 @@ import { DeviceSession, ShopSettings } from '../types';
 import { BrandLogo } from '../components/common/BrandLogo';
 import { ConnectionBadge } from '../components/common/ConnectionBadge';
 import { InstallAppCard } from '../components/common/InstallAppCard';
+import { PriceManagementSection } from '../components/settings/PriceManagementSection';
 import { formatRelativeTime } from '../utils/orderUi';
 
-type SettingsSectionKey = 'shop' | 'account' | 'notifications' | 'app';
+type SettingsSectionKey = 'shop' | 'pricing' | 'account' | 'notifications' | 'app';
 
 export const SettingsPage: React.FC = () => {
   const { language, setLanguage, t } = useLanguage();
@@ -258,6 +260,7 @@ export const SettingsPage: React.FC = () => {
 
   const sections: Array<{ key: SettingsSectionKey; label: string; icon: React.ElementType }> = [
     { key: 'shop', label: t.shopInformation, icon: Store },
+    { key: 'pricing', label: t.priceManagement, icon: IndianRupee },
     { key: 'account', label: t.accountAndSecurity, icon: Shield },
     { key: 'notifications', label: t.notificationsSection, icon: Bell },
     { key: 'app', label: t.appPreferences, icon: Monitor },
@@ -698,6 +701,20 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 )}
               </div>
+            </motion.div>
+          )}
+
+          {/* ========================================================= */}
+          {/* SECTION 2.5: PRICE MANAGEMENT                             */}
+          {/* ========================================================= */}
+          {activeSection === 'pricing' && (
+            <motion.div
+              key="pricing"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16 }}
+            >
+              <PriceManagementSection />
             </motion.div>
           )}
 

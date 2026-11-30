@@ -370,4 +370,67 @@ export const api = {
   getInvoiceById: async (id: string): Promise<Invoice> => {
     return request(`/admin/invoices/${encodeURIComponent(id)}`);
   },
+
+  // Catalogue & Price Management
+  getAdminCategories: async (): Promise<import('../types').Category[]> => {
+    return request('/admin/categories', { cache: 'no-store' });
+  },
+
+  getAdminProducts: async (): Promise<import('../types').Product[]> => {
+    return request('/admin/products', { cache: 'no-store' });
+  },
+
+  createProduct: async (payload: {
+    nameEn: string;
+    nameTa?: string;
+    categoryId: string;
+    imageUrl: string;
+    shortDescEn?: string;
+    shortDescTa?: string;
+    descriptionEn?: string;
+    descriptionTa?: string;
+    allowSkinSelection?: boolean;
+    supportedCuts?: string[];
+    isAvailable?: boolean;
+    variants: Array<{
+      weightGrams: number;
+      weightLabelEn: string;
+      weightLabelTa?: string;
+      price: number;
+      stockCount?: number;
+    }>;
+  }): Promise<import('../types').Product> => {
+    return request('/admin/products', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateProductVariant: async (
+    productId: string,
+    variantId: string,
+    payload: {
+      price?: number;
+      stockCount?: number;
+      isAvailable?: boolean;
+    }
+  ): Promise<import('../types').Product> => {
+    return request(
+      `/admin/products/${encodeURIComponent(productId)}/variants/${encodeURIComponent(variantId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  toggleProductAvailability: async (
+    productId: string,
+    isAvailable: boolean
+  ): Promise<import('../types').Product> => {
+    return request(`/admin/products/${encodeURIComponent(productId)}/availability`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isAvailable }),
+    });
+  },
 };

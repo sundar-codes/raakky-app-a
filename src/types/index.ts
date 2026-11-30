@@ -1,6 +1,6 @@
 export type Language = 'en' | 'ta';
 
-export type StaffRole = 'MANAGER';
+export type StaffRole = 'OWNER' | 'MANAGER' | 'STAFF';
 
 export interface StaffUser {
   id: string;
