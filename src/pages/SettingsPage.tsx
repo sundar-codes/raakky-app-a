@@ -36,6 +36,7 @@ import { BrandLogo } from '../components/common/BrandLogo';
 import { ConnectionBadge } from '../components/common/ConnectionBadge';
 import { InstallAppCard } from '../components/common/InstallAppCard';
 import { PriceManagementSection } from '../components/settings/PriceManagementSection';
+import { NotificationSoundPicker } from '../components/settings/NotificationSoundPicker';
 import { formatRelativeTime } from '../utils/orderUi';
 
 type SettingsSectionKey = 'shop' | 'pricing' | 'account' | 'notifications' | 'app';
@@ -789,6 +790,9 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Notification Audio Presets & Custom Browser Upload */}
+              <NotificationSoundPicker />
 
               {/* Browser Push Notifications */}
               <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-t border-line">

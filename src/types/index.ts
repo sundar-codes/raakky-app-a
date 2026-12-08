@@ -346,10 +346,27 @@ export interface DeviceSession {
   expiresAt: string;
 }
 
+export type BuiltinNotificationSoundId =
+  | 'kitchen-chime'
+  | 'counter-bell'
+  | 'urgent-alert'
+  | 'soft-melody'
+  | 'door-chime'
+  | 'digital-beep';
+
+export interface CustomNotificationAudioMeta {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: string;
+}
+
 export interface NotificationPreferences {
   enabled: boolean;
   soundEnabled: boolean;
   browserNotificationsEnabled: boolean;
+  soundId: string;
 }
 
 export interface ToastNotification {

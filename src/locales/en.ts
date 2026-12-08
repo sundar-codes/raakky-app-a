@@ -133,6 +133,10 @@ export const en = {
   changePassword: 'Change Shared Password',
   activeDevices: 'Active Devices',
   soundAlerts: 'New Order Sound Chime',
+  notificationAudioTitle: 'Notification Audio',
+  notificationAudioHelp: 'Choose a built-in ringtone or upload your own custom audio saved in this browser.',
+  uploadCustomAudio: 'Add Custom Audio',
+  customAudioHint: 'MP3, WAV, M4A, OGG or AAC (max 5 MB, saved in this browser).',
   browserAlerts: 'Browser Notifications',
   themePreference: 'Theme Preference',
 };

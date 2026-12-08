@@ -184,6 +184,55 @@ test('Canonical 0004 catalog offers strictly Broiler Chicken cuts (no country ch
   assert.ok(catalogSqlNoComments.includes('chicken 65 fry pieces'), 'Plain Chicken 65 fry pieces cut must exist');
 });
 
+test('Notification audio service, context, Settings UI picker, and bilingual keys support presets and browser custom audio', () => {
+  const soundServiceSrc = fs.readFileSync('src/services/notificationSounds.ts', 'utf8');
+  const expectedPresets = [
+    'kitchen-chime',
+    'counter-bell',
+    'urgent-alert',
+    'soft-melody',
+    'door-chime',
+    'digital-beep',
+  ];
+  for (const presetId of expectedPresets) {
+    assert.ok(soundServiceSrc.includes(`'${presetId}'`), `Missing built-in sound preset: ${presetId}`);
+  }
+  assert.ok(soundServiceSrc.includes("DEFAULT_SOUND_ID: BuiltinNotificationSoundId = 'kitchen-chime'"));
+  assert.ok(soundServiceSrc.includes('export function isBuiltinSoundId'));
+  assert.ok(soundServiceSrc.includes('export async function saveCustomNotificationAudio'));
+  assert.ok(soundServiceSrc.includes('export async function listCustomNotificationAudios'));
+  assert.ok(soundServiceSrc.includes('export async function getCustomAudioData'));
+  assert.ok(soundServiceSrc.includes('export async function deleteCustomNotificationAudio'));
+  assert.ok(soundServiceSrc.includes('export function playBuiltinTone'));
+  assert.ok(soundServiceSrc.includes('indexedDB'), 'Custom audio storage must support IndexedDB');
+  assert.ok(soundServiceSrc.includes('localStorage'), 'Custom audio storage must include localStorage fallback');
+
+  const notifCtxSrc = fs.readFileSync('src/contexts/NotificationContext.tsx', 'utf8');
+  assert.ok(notifCtxSrc.includes('soundId: DEFAULT_SOUND_ID'));
+  assert.ok(notifCtxSrc.includes('uploadCustomAudio'));
+  assert.ok(notifCtxSrc.includes('removeCustomAudio'));
+  assert.ok(notifCtxSrc.includes('stopNotificationSound'));
+  assert.ok(notifCtxSrc.includes('decodeAudioData'));
+  assert.ok(notifCtxSrc.includes('new Audio('));
+
+  const pickerSrc = fs.readFileSync('src/components/settings/NotificationSoundPicker.tsx', 'utf8');
+  assert.ok(pickerSrc.includes('BUILTIN_NOTIFICATION_SOUNDS'));
+  assert.ok(pickerSrc.includes('type="file"'));
+  assert.ok(pickerSrc.includes('uploadCustomAudio'));
+  assert.ok(pickerSrc.includes('removeCustomAudio'));
+  assert.ok(pickerSrc.includes('playNewOrderSound'));
+
+  const settingsSrc = fs.readFileSync('src/pages/SettingsPage.tsx', 'utf8');
+  assert.ok(settingsSrc.includes('<NotificationSoundPicker />'));
+
+  const enFile = fs.readFileSync('src/locales/en.ts', 'utf8');
+  const taFile = fs.readFileSync('src/locales/ta.ts', 'utf8');
+  for (const key of ['notificationAudioTitle', 'notificationAudioHelp', 'uploadCustomAudio', 'customAudioHint']) {
+    assert.ok(enFile.includes(`${key}:`), `English locale missing key: ${key}`);
+    assert.ok(taFile.includes(`${key}:`), `Tamil locale missing key: ${key}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 

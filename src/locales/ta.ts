@@ -135,6 +135,10 @@ export const ta: typeof en = {
   changePassword: 'கடவுச்சொல் மாற்று',
   activeDevices: 'செயலில் உள்ள சாதனங்கள்',
   soundAlerts: 'புதிய ஆர்டர் ஒலி',
+  notificationAudioTitle: 'அறிவிப்பு ஒலி தேர்வு',
+  notificationAudioHelp: 'உள்ளமைக்கப்பட்ட ஒலியைத் தேர்ந்தெடுக்கவும் அல்லது உங்கள் சொந்த ஆடியோவை உலாவியில் சேமிக்கவும்.',
+  uploadCustomAudio: 'சொந்த ஆடியோ சேர்',
+  customAudioHint: 'MP3, WAV, M4A, OGG அல்லது AAC (அதிகபட்சம் 5 MB, இந்த உலாவியில் சேமிக்கப்படும்).',
   browserAlerts: 'உலாவி அறிவிப்புகள்',
   themePreference: 'வண்ணத் தோற்றம்',
 };
