@@ -206,6 +206,7 @@ test('Notification audio service, context, Settings UI picker, and bilingual key
   assert.ok(soundServiceSrc.includes('export function playBuiltinTone'));
   assert.ok(soundServiceSrc.includes('indexedDB'), 'Custom audio storage must support IndexedDB');
   assert.ok(soundServiceSrc.includes('localStorage'), 'Custom audio storage must include localStorage fallback');
+  assert.ok(soundServiceSrc.includes('navigator.storage.persist'), 'Custom audio storage must request persistent browser storage');
 
   const notifCtxSrc = fs.readFileSync('src/contexts/NotificationContext.tsx', 'utf8');
   assert.ok(notifCtxSrc.includes('soundId: DEFAULT_SOUND_ID'));

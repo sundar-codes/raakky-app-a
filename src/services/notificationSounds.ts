@@ -92,6 +92,22 @@ function openAudioDatabase(): Promise<IDBDatabase> {
   });
 }
 
+async function requestPersistentBrowserStorage(): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      const alreadyPersisted =
+        typeof navigator.storage.persisted === 'function'
+          ? await navigator.storage.persisted()
+          : false;
+      if (!alreadyPersisted) {
+        await navigator.storage.persist();
+      }
+    }
+  } catch {
+    // Ignore permission/unsupported errors gracefully
+  }
+}
+
 function readLocalFallbackList(): LocalFallbackAudioRecord[] {
   try {
     const raw = localStorage.getItem(LOCAL_FALLBACK_KEY);
@@ -128,62 +144,63 @@ function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+function toMeta({ id, name, mimeType, size, createdAt }: CustomNotificationAudioMeta): CustomNotificationAudioMeta {
+  return { id, name, mimeType, size, createdAt };
+}
+
 export async function listCustomNotificationAudios(): Promise<CustomNotificationAudioMeta[]> {
+  const fallbackItems = readLocalFallbackList().map(toMeta);
+  const byId = new Map<string, CustomNotificationAudioMeta>(fallbackItems.map((m) => [m.id, m]));
+
   try {
     const db = await openAudioDatabase();
-    return await new Promise<CustomNotificationAudioMeta[]>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const rows = (req.result || []) as StoredCustomAudioRecord[];
-        resolve(
-          rows
-            .map(({ id, name, mimeType, size, createdAt }) => ({
-              id,
-              name,
-              mimeType,
-              size,
-              createdAt,
-            }))
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-        );
-      };
-      req.onerror = () => reject(req.error);
-    });
+    try {
+      const idbRows = await new Promise<StoredCustomAudioRecord[]>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).getAll();
+        req.onsuccess = () => resolve((req.result || []) as StoredCustomAudioRecord[]);
+        req.onerror = () => reject(req.error);
+      });
+      for (const row of idbRows) {
+        byId.set(row.id, toMeta(row));
+      }
+    } finally {
+      db.close();
+    }
   } catch {
-    return readLocalFallbackList().map(({ id, name, mimeType, size, createdAt }) => ({
-      id,
-      name,
-      mimeType,
-      size,
-      createdAt,
-    }));
+    // Fallback items are already included in byId
   }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
 }
 
 export async function getCustomAudioData(id: string): Promise<StoredCustomAudioRecord | null> {
   if (!id || isBuiltinSoundId(id)) return null;
   try {
     const db = await openAudioDatabase();
-    return await new Promise<StoredCustomAudioRecord | null>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(id);
-      req.onsuccess = () => resolve((req.result as StoredCustomAudioRecord) || null);
-      req.onerror = () => reject(req.error);
-    });
+    try {
+      const found = await new Promise<StoredCustomAudioRecord | null>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(id);
+        req.onsuccess = () => resolve((req.result as StoredCustomAudioRecord) || null);
+        req.onerror = () => reject(req.error);
+      });
+      if (found) return found;
+    } finally {
+      db.close();
+    }
   } catch {
-    const fallback = readLocalFallbackList().find((item) => item.id === id);
-    if (!fallback) return null;
-    return {
-      id: fallback.id,
-      name: fallback.name,
-      mimeType: fallback.mimeType,
-      size: fallback.size,
-      createdAt: fallback.createdAt,
-      data: dataUrlToArrayBuffer(fallback.dataUrl),
-    };
+    // Check localStorage fallback below
   }
+
+  const fallback = readLocalFallbackList().find((item) => item.id === id);
+  if (!fallback) return null;
+  return {
+    ...toMeta(fallback),
+    data: dataUrlToArrayBuffer(fallback.dataUrl),
+  };
 }
 
 async function verifyBrowserCanPlayAudio(buffer: ArrayBuffer, mimeType: string): Promise<void> {
@@ -262,26 +279,28 @@ export async function saveCustomNotificationAudio(file: File): Promise<CustomNot
     data: buffer,
   };
 
+  await requestPersistentBrowserStorage();
+
   try {
     const db = await openAudioDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.put(record);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.put(record);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     if (file.size > 1_500_000) {
       throw new Error('Browser storage is restricted; try a smaller audio file under 1.5 MB.');
     }
     const next = [
       {
-        id: record.id,
-        name: record.name,
-        mimeType: record.mimeType,
-        size: record.size,
-        createdAt: record.createdAt,
+        ...toMeta(record),
         dataUrl: arrayBufferToDataUrl(buffer, mimeType),
       },
       ...readLocalFallbackList(),
@@ -289,26 +308,29 @@ export async function saveCustomNotificationAudio(file: File): Promise<CustomNot
     writeLocalFallbackList(next);
   }
 
-  return {
-    id: record.id,
-    name: record.name,
-    mimeType: record.mimeType,
-    size: record.size,
-    createdAt: record.createdAt,
-  };
+  return toMeta(record);
 }
 
 export async function deleteCustomNotificationAudio(id: string): Promise<void> {
   try {
     const db = await openAudioDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const req = tx.objectStore(IDB_STORE).delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const req = tx.objectStore(IDB_STORE).delete(id);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      db.close();
+    }
   } catch {
-    const filtered = readLocalFallbackList().filter((item) => item.id !== id);
+    // Continue to clear fallback copy if present
+  }
+
+  const existing = readLocalFallbackList();
+  const filtered = existing.filter((item) => item.id !== id);
+  if (filtered.length !== existing.length) {
     writeLocalFallbackList(filtered);
   }
 }
