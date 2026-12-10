@@ -19,10 +19,15 @@ import { api } from '../services/api';
 import { Order, OrderStatus } from '../types';
 import { OrderCard } from '../components/orders/OrderCard';
 import { RejectOrderModal } from '../components/orders/RejectOrderModal';
+import { UpiVerificationPanel } from '../components/orders/UpiVerificationPanel';
 import { OrdersListSkeleton } from '../components/common/LoadingSkeletons';
-import { formatRelativeTime } from '../utils/orderUi';
+import {
+  formatRelativeTime,
+  getEffectivePaymentVerificationStatus,
+  isUpiOrder,
+} from '../utils/orderUi';
 
-type OrderFilterKey = 'ALL' | 'PENDING' | 'ACCEPTED' | 'PREPARING' | 'READY';
+type OrderFilterKey = 'ALL' | 'PENDING' | 'ACCEPTED' | 'PREPARING' | 'READY' | 'UPI_VERIFY';
 
 export const OrdersPage: React.FC = () => {
   const { language, t } = useLanguage();
@@ -42,7 +47,7 @@ export const OrdersPage: React.FC = () => {
 
   const initialFilter = (searchParams.get('filter')?.toUpperCase() as OrderFilterKey) || 'ALL';
   const [activeFilter, setActiveFilter] = useState<OrderFilterKey>(
-    ['ALL', 'PENDING', 'ACCEPTED', 'PREPARING', 'READY'].includes(initialFilter)
+    ['ALL', 'PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'UPI_VERIFY'].includes(initialFilter)
       ? initialFilter
       : 'ALL'
   );
@@ -70,6 +75,14 @@ export const OrdersPage: React.FC = () => {
         activeFilter === 'READY' &&
         ord.status !== 'READY_FOR_PICKUP' &&
         ord.status !== 'OUT_FOR_DELIVERY'
+      ) {
+        return false;
+      }
+      if (
+        activeFilter === 'UPI_VERIFY' &&
+        (!isUpiOrder(ord) ||
+          getEffectivePaymentVerificationStatus(ord) === 'paid' ||
+          ord.paymentStatus === 'PAID')
       ) {
         return false;
       }
@@ -160,6 +173,21 @@ export const OrdersPage: React.FC = () => {
       return;
     }
 
+    if (
+      nextStatus === 'COMPLETED' &&
+      isUpiOrder(order) &&
+      getEffectivePaymentVerificationStatus(order) !== 'paid' &&
+      order.paymentStatus !== 'PAID'
+    ) {
+      addToast(
+        'warning',
+        'Verify UPI Payment First',
+        'முதலில் UPI பணத்தை சரிபார்க்கவும்',
+        'Verify actual bank/UPI credit before marking delivery completed.'
+      );
+      return;
+    }
+
     const executeUpdate = async () => {
       setBusyOrderId(order.id);
       try {
@@ -196,11 +224,96 @@ export const OrdersPage: React.FC = () => {
     }
   };
 
+  const handleVerifyUpiPayment = (
+    order: Order,
+    decision: 'paid' | 'unpaid' | 'failed',
+    options?: { paymentReference?: string; notes?: string }
+  ) => {
+    if (isOffline) {
+      addToast('warning', t.connectionOffline, t.connectionOffline, t.offlineActionDisabled);
+      return;
+    }
+
+    const isMarkingPaid = decision === 'paid';
+    showConfirmDialog({
+      titleEn: isMarkingPaid
+        ? `Confirm UPI Payment Received (${order.orderNumber})?`
+        : decision === 'failed'
+        ? `Mark UPI Payment Failed (${order.orderNumber})?`
+        : `Keep UPI Order Unpaid (${order.orderNumber})?`,
+      titleTa: isMarkingPaid
+        ? `UPI பணவரவை உறுதி செய்யவா (${order.orderNumber})?`
+        : `UPI பணம் வரவில்லை எனப் பதியவா?`,
+      messageEn: isMarkingPaid
+        ? `Confirm ₹${order.finalTotal.toFixed(2)} was actually credited to 8838868286@okbizaxis in your UPI app or bank account.`
+        : 'Customer can retry UPI payment and delivery cannot be completed until payment is verified.',
+      messageTa: isMarkingPaid
+        ? `₹${order.finalTotal.toFixed(2)} தொகை 8838868286@okbizaxis கணக்கில் வரவு வைக்கப்பட்டுள்ளதா எனச் சரிபார்க்கவும்.`
+        : 'வாடிக்கையாளர் மீண்டும் UPI மூலம் பணம் செலுத்தலாம்.',
+      confirmLabelEn: isMarkingPaid
+        ? 'Confirm Payment Received'
+        : decision === 'failed'
+        ? 'Mark Failed'
+        : 'Keep Unpaid',
+      confirmLabelTa: isMarkingPaid ? 'பணம் பெற்றதை உறுதி செய்' : 'உறுதி செய்',
+      isDestructive: !isMarkingPaid,
+      onConfirm: async () => {
+        setBusyOrderId(order.id);
+        try {
+          const res = await api.verifyUpiPayment(order.id, {
+            decision,
+            paymentReference: options?.paymentReference,
+            notes: options?.notes,
+          });
+          applyOrderUpdate(res.order);
+          addToast(
+            isMarkingPaid ? 'success' : 'warning',
+            isMarkingPaid ? 'UPI Payment Verified' : 'UPI Verification Updated',
+            isMarkingPaid ? 'UPI பணம் உறுதிசெய்யப்பட்டது' : 'UPI நிலை புதுப்பிக்கப்பட்டது',
+            isMarkingPaid
+              ? `Payment marked paid for ${order.orderNumber}.`
+              : `Order ${order.orderNumber} updated to ${decision}.`
+          );
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Payment verification update failed';
+          addToast('error', 'Verification Failed', 'சரிபார்ப்பு தோல்வி', msg, msg);
+          refreshOrders(true);
+        } finally {
+          setBusyOrderId(null);
+        }
+      },
+    });
+  };
+
   const acceptedCount = activeOrders.filter((o) => o.status === 'ACCEPTED').length;
   const preparingCount = activeOrders.filter((o) => o.status === 'PREPARING').length;
   const readyCount = activeOrders.filter(
     (o) => o.status === 'READY_FOR_PICKUP' || o.status === 'OUT_FOR_DELIVERY'
   ).length;
+  const upiVerificationQueue = useMemo(
+    () =>
+      activeOrders
+        .filter(
+          (o) =>
+            isUpiOrder(o) &&
+            getEffectivePaymentVerificationStatus(o) !== 'paid' &&
+            o.paymentStatus !== 'PAID'
+        )
+        .sort((a, b) => {
+          const aPend = getEffectivePaymentVerificationStatus(a) === 'verification_pending' ? 0 : 1;
+          const bPend = getEffectivePaymentVerificationStatus(b) === 'verification_pending' ? 0 : 1;
+          if (aPend !== bPend) return aPend - bPend;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        }),
+    [activeOrders]
+  );
+  const upiPendingReviewList = useMemo(
+    () =>
+      upiVerificationQueue.filter(
+        (o) => getEffectivePaymentVerificationStatus(o) === 'verification_pending'
+      ),
+    [upiVerificationQueue]
+  );
 
   const filterChips: Array<{ key: OrderFilterKey; label: string; count: number }> = [
     { key: 'ALL', label: t.all, count: activeOrders.length },
@@ -208,6 +321,7 @@ export const OrdersPage: React.FC = () => {
     { key: 'ACCEPTED', label: t.statusAccepted, count: acceptedCount },
     { key: 'PREPARING', label: t.statusPreparing, count: preparingCount },
     { key: 'READY', label: t.filterReadyLabel, count: readyCount },
+    { key: 'UPI_VERIFY', label: 'UPI Verify', count: upiVerificationQueue.length },
   ];
 
   const isFilteredView = activeFilter !== 'ALL' || searchQuery.trim().length > 0;
@@ -321,8 +435,8 @@ export const OrdersPage: React.FC = () => {
           </button>
         </div>
 
-        {/* Scrollable Filter Chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        {/* Filter Chips */}
+        <div className="flex items-center gap-1.5 overflow-x-auto sm:flex-wrap no-scrollbar pb-0.5">
           {filterChips.map((chip) => {
             const selected = activeFilter === chip.key;
             return (
@@ -355,6 +469,68 @@ export const OrdersPage: React.FC = () => {
         <OrdersListSkeleton count={4} />
       ) : (
         <div className="space-y-6">
+          {/* SECTION 0: UPI PAYMENT VERIFICATION QUEUE */}
+          {(activeFilter === 'UPI_VERIFY' || upiPendingReviewList.length > 0) && (
+            <section aria-labelledby="upi-verify-heading" className="space-y-3">
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <div className="flex items-center gap-2">
+                  <h2
+                    id="upi-verify-heading"
+                    className="font-heading font-extrabold text-xl uppercase tracking-wide text-ink-primary"
+                  >
+                    UPI Payment Verification
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-extrabold">
+                    {activeFilter === 'UPI_VERIFY'
+                      ? upiVerificationQueue.length
+                      : upiPendingReviewList.length}
+                  </span>
+                </div>
+                {activeFilter !== 'UPI_VERIFY' && upiVerificationQueue.length > upiPendingReviewList.length && (
+                  <button
+                    type="button"
+                    onClick={() => handleFilterChange('UPI_VERIFY')}
+                    className="text-xs font-bold text-raakky-red hover:underline"
+                  >
+                    All Unpaid UPI ({upiVerificationQueue.length})
+                  </button>
+                )}
+              </div>
+
+              {(activeFilter === 'UPI_VERIFY' ? upiVerificationQueue : upiPendingReviewList).length === 0 ? (
+                <div className="bg-surface-card border border-line rounded-2xl p-6 text-center text-xs text-ink-muted">
+                  All active UPI orders have been verified.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 sm:gap-4">
+                  {(activeFilter === 'UPI_VERIFY' ? upiVerificationQueue : upiPendingReviewList).map(
+                    (upiOrd) => (
+                      <div
+                        key={`verify-${upiOrd.id}`}
+                        className="bg-surface-card rounded-2xl border border-amber-300/80 dark:border-amber-700/50 p-3.5 shadow-card space-y-2.5"
+                      >
+                        <UpiVerificationPanel
+                          order={upiOrd}
+                          isOffline={isOffline}
+                          isBusy={busyOrderId === upiOrd.id}
+                          onVerifyPayment={handleVerifyUpiPayment}
+                        />
+                        <div className="flex justify-end">
+                          <Link
+                            to={`/orders/${upiOrd.id}`}
+                            className="text-xs font-bold text-raakky-red hover:underline"
+                          >
+                            Open Full Order Details →
+                          </Link>
+                        </div>
+                      </div>
+                    )
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* SECTION 1: INCOMING ORDERS (PENDING) */}
           {(activeFilter === 'ALL' || activeFilter === 'PENDING') && (
             <section aria-labelledby="incoming-orders-heading" className="space-y-3">
@@ -420,7 +596,7 @@ export const OrdersPage: React.FC = () => {
           )}
 
           {/* SECTION 2: ACTIVE ORDERS */}
-          {activeFilter !== 'PENDING' && (
+          {activeFilter !== 'PENDING' && activeFilter !== 'UPI_VERIFY' && (
             <section aria-labelledby="active-orders-heading" className="space-y-3">
               <div className="flex items-center justify-between gap-2 px-0.5">
                 <div className="flex items-center gap-2">

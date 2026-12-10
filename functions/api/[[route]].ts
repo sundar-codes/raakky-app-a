@@ -38,6 +38,7 @@ import {
   revokeStaffSessionD1,
   sanitizeDeviceLabel,
   updateOrderStatusD1,
+  verifyUpiPaymentD1,
   updateSettingsD1,
   verifyAndTouchSessionD1,
   verifyStaffCredentialsD1,
@@ -1257,6 +1258,13 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
         if (!(validTransitions[order.status] || []).includes(newStatus)) {
           return errorResponse(`Invalid transition from ${order.status} to ${newStatus}`, 400);
         }
+        if (newStatus === 'COMPLETED' && String(order.paymentMethod || '').startsWith('UPI') && order.paymentStatus !== 'PAID') {
+          return errorResponse(
+            'Cannot complete delivery while UPI payment is unpaid or awaiting verification. Verify incoming UPI credit first.',
+            409,
+            'UPI_PAYMENT_NOT_VERIFIED'
+          );
+        }
         const now = new Date().toISOString();
         order.status = newStatus;
         order.updatedAt = now;
@@ -1270,6 +1278,41 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
         return jsonResponse({ success: true, order });
       }
 
+      // VERIFY UPI PAYMENT (Confirm Received / Payment Not Received)
+      const verifyUpiMatch = path.match(/^\/admin\/orders\/([^\/]+)\/verify-payment$/);
+      if (verifyUpiMatch && method === 'POST') {
+        const orderId = decodeURIComponent(verifyUpiMatch[1]);
+        const body = await safeJson(request);
+
+        if (db) {
+          return jsonResponse(await verifyUpiPaymentD1(db, orderId, body, staffClaims));
+        }
+
+        const order: any = memoryStore.orders.find((o) => o.id === orderId);
+        if (!order) return errorResponse('Order not found', 404);
+        const decision = body?.decision;
+        if (decision !== 'paid' && decision !== 'unpaid' && decision !== 'failed') {
+          return errorResponse('Invalid payment verification decision', 400);
+        }
+        if (order.paymentStatus === 'PAID') {
+          return errorResponse('Payment already marked paid', 409);
+        }
+        const now = new Date().toISOString();
+        order.paymentVerificationStatus = decision;
+        order.paymentStatus = decision === 'paid' ? 'PAID' : decision === 'failed' ? 'FAILED' : 'PENDING';
+        if (decision === 'paid') {
+          order.paymentVerifiedAt = now;
+          order.paymentVerifiedBy = `${staffClaims.fullName} (${staffClaims.sub})`;
+        } else {
+          order.paymentVerifiedAt = undefined;
+          order.paymentVerifiedBy = undefined;
+        }
+        order.updatedAt = now;
+        const invoice = memoryStore.invoices.find((i) => i.orderId === orderId);
+        if (invoice) invoice.paymentStatus = order.paymentStatus;
+        return jsonResponse({ success: true, order, invoice });
+      }
+
       // RECORD PAYMENT
       const paymentMatch = path.match(/^\/admin\/orders\/([^\/]+)\/record-payment$/);
       if (paymentMatch && method === 'POST') {
@@ -1280,9 +1323,12 @@ export const onRequest: any = async (context: { request: Request; env: Env; para
           return jsonResponse(await recordOrderPaymentD1(db, orderId, body, staffClaims));
         }
 
-        const order = memoryStore.orders.find((o) => o.id === orderId);
+        const order: any = memoryStore.orders.find((o) => o.id === orderId);
         if (!order) return errorResponse('Order not found', 404);
         order.paymentStatus = 'PAID';
+        order.paymentVerificationStatus = 'paid';
+        order.paymentVerifiedAt = new Date().toISOString();
+        order.paymentVerifiedBy = `${staffClaims.fullName} (${staffClaims.sub})`;
         order.updatedAt = new Date().toISOString();
         const invoice = memoryStore.invoices.find((i) => i.orderId === orderId);
         if (invoice) invoice.paymentStatus = 'PAID';

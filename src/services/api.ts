@@ -367,6 +367,20 @@ export const api = {
     });
   },
 
+  verifyUpiPayment: async (
+    orderId: string,
+    payload: {
+      decision: 'paid' | 'unpaid' | 'failed';
+      paymentReference?: string;
+      notes?: string;
+    }
+  ): Promise<{ success: boolean; order: Order; invoice?: Invoice | null }> => {
+    return request(`/admin/orders/${encodeURIComponent(orderId)}/verify-payment`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   getInvoiceById: async (id: string): Promise<Invoice> => {
     return request(`/admin/invoices/${encodeURIComponent(id)}`);
   },

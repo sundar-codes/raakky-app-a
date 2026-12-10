@@ -153,6 +153,12 @@ export type PaymentMethod =
 
 export type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'REFUNDED';
 
+export type PaymentVerificationStatus =
+  | 'unpaid'
+  | 'verification_pending'
+  | 'paid'
+  | 'failed';
+
 export interface CustomerAddress {
   id?: string;
   label?: 'Home' | 'Work' | 'Other';
@@ -218,6 +224,12 @@ export interface Order {
   finalTotal: number;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
+  paymentVerificationStatus?: PaymentVerificationStatus;
+  paymentReference?: string;
+  paymentInitiatedAt?: string;
+  paymentConfirmationRequestedAt?: string;
+  paymentVerifiedAt?: string;
+  paymentVerifiedBy?: string;
   upiTransactionId?: string;
   upiApp?: string;
   estimatedTime?: string;

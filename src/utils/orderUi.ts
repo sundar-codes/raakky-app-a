@@ -1,4 +1,26 @@
-import { Order, OrderStatus, PaymentMethod, PaymentStatus } from '../types';
+import { Order, OrderStatus, PaymentMethod, PaymentStatus, PaymentVerificationStatus } from '../types';
+
+export function isUpiOrder(order: Pick<Order, 'paymentMethod'>): boolean {
+  const m = String(order.paymentMethod || '').trim().toUpperCase();
+  return (
+    m === 'UPI_QR' ||
+    m === 'UPI_ID' ||
+    m === 'UPI_GPAY' ||
+    m === 'UPI_PHONEPE' ||
+    m === 'UPI_PAYTM' ||
+    m === 'UPI' ||
+    m === 'UPI_PAYMENT'
+  );
+}
+
+export function getEffectivePaymentVerificationStatus(
+  order: Pick<Order, 'paymentStatus' | 'paymentVerificationStatus'>
+): PaymentVerificationStatus {
+  if (order.paymentVerificationStatus) return order.paymentVerificationStatus;
+  if (order.paymentStatus === 'PAID') return 'paid';
+  if (order.paymentStatus === 'FAILED') return 'failed';
+  return 'unpaid';
+}
 
 export interface StatusStyleMeta {
   labelEn: string;
@@ -112,21 +134,33 @@ export function getOrderStatusMeta(status: OrderStatus): StatusStyleMeta {
   }
 }
 
-export function getPaymentBadgeMeta(status: PaymentStatus, method: PaymentMethod) {
+export function getPaymentBadgeMeta(
+  status: PaymentStatus,
+  method: PaymentMethod,
+  verificationStatus?: PaymentVerificationStatus
+) {
   const methodShort =
     method === 'CASH_ON_DELIVERY'
       ? 'COD'
       : method === 'PAY_AT_STORE'
       ? 'Pay at Store'
+      : method === 'UPI_QR' || method.startsWith('UPI')
+      ? 'UPI Payment'
       : method.replace(/_/g, ' ');
 
-  if (status === 'PAID') {
+  const effective =
+    verificationStatus ||
+    (status === 'PAID' ? 'paid' : status === 'FAILED' ? 'failed' : 'unpaid');
+
+  if (effective === 'paid' || status === 'PAID') {
     return {
       labelEn: 'Paid',
       labelTa: 'செலுத்தப்பட்டது',
       methodLabel: methodShort,
+      verificationState: 'paid' as PaymentVerificationStatus,
       isPaid: true,
       isFailed: false,
+      isVerificationPending: false,
       style: {
         backgroundColor: 'var(--rk-state-completed-bg)',
         borderColor: 'var(--rk-state-completed-border)',
@@ -135,13 +169,32 @@ export function getPaymentBadgeMeta(status: PaymentStatus, method: PaymentMethod
     };
   }
 
-  if (status === 'FAILED') {
+  if (effective === 'verification_pending') {
+    return {
+      labelEn: 'Verification Pending',
+      labelTa: 'சரிபார்ப்பு நிலுவை',
+      methodLabel: methodShort,
+      verificationState: 'verification_pending' as PaymentVerificationStatus,
+      isPaid: false,
+      isFailed: false,
+      isVerificationPending: true,
+      style: {
+        backgroundColor: 'rgba(245, 158, 11, 0.16)',
+        borderColor: 'rgba(217, 119, 6, 0.45)',
+        color: '#92400e',
+      },
+    };
+  }
+
+  if (effective === 'failed' || status === 'FAILED') {
     return {
       labelEn: 'Payment Failed',
       labelTa: 'தோல்வி',
       methodLabel: methodShort,
+      verificationState: 'failed' as PaymentVerificationStatus,
       isPaid: false,
       isFailed: true,
+      isVerificationPending: false,
       style: {
         backgroundColor: 'var(--rk-state-cancelled-bg)',
         borderColor: 'var(--rk-state-cancelled-border)',
@@ -154,8 +207,10 @@ export function getPaymentBadgeMeta(status: PaymentStatus, method: PaymentMethod
     labelEn: 'Unpaid',
     labelTa: 'நிலுவை',
     methodLabel: methodShort,
+    verificationState: 'unpaid' as PaymentVerificationStatus,
     isPaid: false,
     isFailed: false,
+    isVerificationPending: false,
     style: {
       backgroundColor: 'var(--rk-state-new-bg)',
       borderColor: 'var(--rk-state-new-border)',
@@ -228,6 +283,8 @@ export function getNextActionForOrder(order: Order): {
   nextStatus: OrderStatus;
   labelEn: string;
   labelTa: string;
+  blockedReasonEn?: string;
+  blockedReasonTa?: string;
 } | null {
   if (order.status === 'ACCEPTED') {
     return { nextStatus: 'PREPARING', labelEn: 'Mark as Preparing', labelTa: 'தயாரிக்கத் தொடங்கு' };
@@ -238,7 +295,22 @@ export function getNextActionForOrder(order: Order): {
       : { nextStatus: 'READY_FOR_PICKUP', labelEn: 'Mark Ready', labelTa: 'தயாரானது எனக் குறி' };
   }
   if (order.status === 'READY_FOR_PICKUP' || order.status === 'OUT_FOR_DELIVERY') {
-    return { nextStatus: 'COMPLETED', labelEn: 'Mark Completed', labelTa: 'நிறைவு செய்' };
+    const isUnpaidUpi =
+      isUpiOrder(order) &&
+      getEffectivePaymentVerificationStatus(order) !== 'paid' &&
+      order.paymentStatus !== 'PAID';
+
+    return {
+      nextStatus: 'COMPLETED',
+      labelEn: 'Mark Completed',
+      labelTa: 'நிறைவு செய்',
+      blockedReasonEn: isUnpaidUpi
+        ? 'Verify UPI payment receipt before marking delivery completed.'
+        : undefined,
+      blockedReasonTa: isUnpaidUpi
+        ? 'ஆர்டரை நிறைவு செய்வதற்கு முன் UPI பணவரவைச் சரிபார்க்கவும்.'
+        : undefined,
+    };
   }
   return null;
 }

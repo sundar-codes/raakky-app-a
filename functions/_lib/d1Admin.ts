@@ -78,6 +78,71 @@ export function getActorDisplayName(staff: VerifiedStaffClaims): string {
   return label ? `${staff.fullName} (${label})` : staff.fullName;
 }
 
+export function isUpiPaymentMethod(method: unknown): boolean {
+  const m = typeof method === 'string' ? method.trim().toUpperCase() : '';
+  return (
+    m === 'UPI_QR' ||
+    m === 'UPI_ID' ||
+    m === 'UPI_GPAY' ||
+    m === 'UPI_PHONEPE' ||
+    m === 'UPI_PAYTM' ||
+    m === 'UPI' ||
+    m === 'UPI_PAYMENT'
+  );
+}
+
+export function resolvePaymentVerificationStatus(row: Record<string, any>): 'unpaid' | 'verification_pending' | 'paid' | 'failed' {
+  const raw = row.payment_verification_status ? String(row.payment_verification_status) : '';
+  if (raw === 'unpaid' || raw === 'verification_pending' || raw === 'paid' || raw === 'failed') {
+    return raw;
+  }
+  const ps = String(row.payment_status || '').toUpperCase();
+  if (ps === 'PAID') return 'paid';
+  if (ps === 'FAILED') return 'failed';
+  return 'unpaid';
+}
+
+const verifiedUpiSchemaDbs = new WeakSet<object>();
+
+export async function ensureUpiSchemaReady(db: D1Database): Promise<void> {
+  if (!db || typeof db !== 'object' || verifiedUpiSchemaDbs.has(db)) {
+    return;
+  }
+
+  try {
+    const info = await db.prepare('PRAGMA table_info(orders)').all<{ name: string }>();
+    const existingCols = new Set((info.results || []).map((col) => String(col.name)));
+
+    const additiveColumns: Array<[string, string]> = [
+      ['payment_reference', 'TEXT'],
+      ['payment_initiated_at', 'DATETIME'],
+      ['payment_confirmation_requested_at', 'DATETIME'],
+      ['payment_verified_at', 'DATETIME'],
+      ['payment_verified_by', 'TEXT'],
+      [
+        'payment_verification_status',
+        "TEXT CHECK(payment_verification_status IN ('unpaid', 'verification_pending', 'paid', 'failed')) DEFAULT 'unpaid'",
+      ],
+    ];
+
+    for (const [colName, colDef] of additiveColumns) {
+      if (!existingCols.has(colName)) {
+        try {
+          await db.prepare(`ALTER TABLE orders ADD COLUMN ${colName} ${colDef}`).run();
+        } catch (alterErr: any) {
+          if (!/duplicate column/i.test(String(alterErr?.message || ''))) {
+            throw alterErr;
+          }
+        }
+      }
+    }
+
+    verifiedUpiSchemaDbs.add(db);
+  } catch {
+    // Allow explicit migration or normal SQL handling
+  }
+}
+
 async function hasStaffSessionsTableD1(db: D1Database): Promise<boolean> {
   try {
     const row = await db
@@ -515,6 +580,14 @@ function mapAdminOrderRows(
       finalTotal: Number(row.final_total),
       paymentMethod: String(row.payment_method),
       paymentStatus: String(row.payment_status),
+      paymentVerificationStatus: resolvePaymentVerificationStatus(row),
+      paymentReference: row.payment_reference ? String(row.payment_reference) : undefined,
+      paymentInitiatedAt: row.payment_initiated_at ? String(row.payment_initiated_at) : undefined,
+      paymentConfirmationRequestedAt: row.payment_confirmation_requested_at
+        ? String(row.payment_confirmation_requested_at)
+        : undefined,
+      paymentVerifiedAt: row.payment_verified_at ? String(row.payment_verified_at) : undefined,
+      paymentVerifiedBy: row.payment_verified_by ? String(row.payment_verified_by) : undefined,
       upiTransactionId: row.upi_transaction_id ? String(row.upi_transaction_id) : undefined,
       upiApp: row.upi_app ? String(row.upi_app) : undefined,
       estimatedTime: row.estimated_time ? String(row.estimated_time) : undefined,
@@ -1027,6 +1100,20 @@ export async function updateOrderStatusD1(
     );
   }
 
+  // Prevent marking UPI orders COMPLETED/delivered while UPI payment is still unpaid or unverified
+  if (
+    newStatus === 'COMPLETED' &&
+    isUpiPaymentMethod(existing.paymentMethod) &&
+    existing.paymentStatus !== 'PAID' &&
+    existing.paymentVerificationStatus !== 'paid'
+  ) {
+    throw new AdminApiError(
+      'Cannot complete delivery while UPI payment is unpaid or awaiting verification. Verify incoming UPI credit first.',
+      409,
+      'UPI_PAYMENT_NOT_VERIFIED'
+    );
+  }
+
   const actorName = getActorDisplayName(staff);
   const nowIso = new Date().toISOString();
   const completedAt = newStatus === 'COMPLETED' ? nowIso : null;
@@ -1135,6 +1222,7 @@ export async function recordOrderPaymentD1(
   body: { amountCollected?: number; paymentMethod?: string; notes?: string },
   staff: VerifiedStaffClaims
 ) {
+  await ensureUpiSchemaReady(db);
   const existing = await getOrderByIdD1(db, orderId);
   if (!existing) {
     throw new AdminApiError('Order not found', 404, 'ORDER_NOT_FOUND');
@@ -1148,6 +1236,7 @@ export async function recordOrderPaymentD1(
   }
 
   const actorName = getActorDisplayName(staff);
+  const verifiedByIdentity = `${actorName} (${staff.sub})`;
   const nowIso = new Date().toISOString();
   const invoiceRow = await db
     .prepare('SELECT id FROM invoices WHERE order_id = ? LIMIT 1')
@@ -1159,11 +1248,14 @@ export async function recordOrderPaymentD1(
       .prepare(
         `UPDATE orders
          SET payment_status = 'PAID',
+             payment_verification_status = 'paid',
+             payment_verified_at = COALESCE(payment_verified_at, ?),
+             payment_verified_by = COALESCE(payment_verified_by, ?),
              payment_method = COALESCE(?, payment_method),
              updated_at = ?
          WHERE id = ?`
       )
-      .bind(body.paymentMethod || null, nowIso, existing.id),
+      .bind(nowIso, verifiedByIdentity, body.paymentMethod || null, nowIso, existing.id),
     db
       .prepare(`UPDATE invoices SET payment_status = 'PAID' WHERE order_id = ?`)
       .bind(existing.id),
@@ -1188,6 +1280,187 @@ export async function recordOrderPaymentD1(
 
   await db.batch(statements);
   await logAuditD1(db, staff, 'RECORD_PAYMENT', 'orders', existing.id, body);
+
+  const [updatedOrder, updatedInvoiceRow] = await Promise.all([
+    getOrderByIdD1(db, existing.id),
+    db.prepare('SELECT * FROM invoices WHERE order_id = ? LIMIT 1').bind(existing.id).first<Record<string, any>>(),
+  ]);
+
+  return {
+    success: true,
+    order: updatedOrder,
+    invoice: updatedInvoiceRow ? mapInvoiceRow(updatedInvoiceRow) : null,
+  };
+}
+
+export async function verifyUpiPaymentD1(
+  db: D1Database,
+  orderId: string,
+  body: {
+    decision?: 'paid' | 'unpaid' | 'failed';
+    paymentReference?: string;
+    notes?: string;
+  },
+  staff: VerifiedStaffClaims
+) {
+  await ensureUpiSchemaReady(db);
+  const existing = await getOrderByIdD1(db, orderId);
+  if (!existing) {
+    throw new AdminApiError('Order not found', 404, 'ORDER_NOT_FOUND');
+  }
+  if (existing.status === 'REJECTED' || existing.status === 'CANCELLED') {
+    throw new AdminApiError(
+      'Cannot update payment verification for a rejected or cancelled order.',
+      409,
+      'INVALID_ORDER_STATE'
+    );
+  }
+  if (!isUpiPaymentMethod(existing.paymentMethod)) {
+    throw new AdminApiError(
+      'UPI payment verification is only applicable to UPI orders.',
+      400,
+      'NOT_UPI_ORDER'
+    );
+  }
+
+  const decision = body?.decision;
+  if (decision !== 'paid' && decision !== 'unpaid' && decision !== 'failed') {
+    throw new AdminApiError(
+      'Invalid decision. Must be paid, unpaid, or failed.',
+      400,
+      'INVALID_PAYMENT_DECISION'
+    );
+  }
+
+  if (existing.paymentStatus === 'PAID' || existing.paymentVerificationStatus === 'paid') {
+    throw new AdminApiError(
+      'Payment for this order has already been verified and marked paid.',
+      409,
+      'PAYMENT_ALREADY_VERIFIED'
+    );
+  }
+
+  const actorName = getActorDisplayName(staff);
+  const verifiedByIdentity = `${actorName} (${staff.sub})`;
+  const nowIso = new Date().toISOString();
+  const cleanRef =
+    typeof body?.paymentReference === 'string' && body.paymentReference.trim().length > 0
+      ? body.paymentReference.trim().slice(0, 80)
+      : null;
+  const cleanNotes =
+    typeof body?.notes === 'string' && body.notes.trim().length > 0
+      ? body.notes.trim().slice(0, 240)
+      : null;
+
+  const invoiceRow = await db
+    .prepare('SELECT id FROM invoices WHERE order_id = ? LIMIT 1')
+    .bind(existing.id)
+    .first<{ id: string }>();
+
+  if (decision === 'paid') {
+    const updateRes = await db
+      .prepare(
+        `UPDATE orders
+         SET payment_status = 'PAID',
+             payment_verification_status = 'paid',
+             payment_verified_at = ?,
+             payment_verified_by = ?,
+             payment_reference = COALESCE(?, payment_reference, order_number),
+             updated_at = ?
+         WHERE id = ? AND payment_status != 'PAID'`
+      )
+      .bind(nowIso, verifiedByIdentity, cleanRef, nowIso, existing.id)
+      .run();
+
+    if (updateRes.meta.changes === 0) {
+      throw new AdminApiError(
+        'Payment was already confirmed on another device.',
+        409,
+        'PAYMENT_ALREADY_VERIFIED'
+      );
+    }
+
+    await db.batch([
+      db.prepare(`UPDATE invoices SET payment_status = 'PAID' WHERE order_id = ?`).bind(existing.id),
+      db
+        .prepare(
+          `INSERT INTO payments (
+            id, order_id, invoice_id, amount, currency, status, payment_method, collected_by, collected_at, notes, created_at
+          ) VALUES (?, ?, ?, ?, 'INR', 'PAID', ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `pay_${crypto.randomUUID()}`,
+          existing.id,
+          invoiceRow?.id || null,
+          existing.finalTotal,
+          existing.paymentMethod,
+          verifiedByIdentity,
+          nowIso,
+          cleanNotes || 'UPI credit verified via bank/merchant UPI app by delivery partner or shop counter',
+          nowIso
+        ),
+      db
+        .prepare(
+          `INSERT INTO order_status_logs (id, order_id, status, changed_by, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `slog_${crypto.randomUUID()}`,
+          existing.id,
+          existing.status,
+          actorName,
+          cleanNotes || 'UPI payment manually verified as received (paid)',
+          nowIso
+        ),
+    ]);
+
+    await logAuditD1(db, staff, 'VERIFY_UPI_PAYMENT_PAID', 'orders', existing.id, {
+      decision: 'paid',
+      verifiedBy: verifiedByIdentity,
+      paymentReference: cleanRef || existing.paymentReference,
+      notes: cleanNotes,
+    });
+  } else {
+    const mappedDbStatus = decision === 'failed' ? 'FAILED' : 'PENDING';
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE orders
+           SET payment_status = ?,
+               payment_verification_status = ?,
+               payment_verified_at = NULL,
+               payment_verified_by = NULL,
+               updated_at = ?
+           WHERE id = ? AND payment_status != 'PAID'`
+        )
+        .bind(mappedDbStatus, decision, nowIso, existing.id),
+      db
+        .prepare(`UPDATE invoices SET payment_status = ? WHERE order_id = ? AND payment_status != 'PAID'`)
+        .bind(mappedDbStatus, existing.id),
+      db
+        .prepare(
+          `INSERT INTO order_status_logs (id, order_id, status, changed_by, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `slog_${crypto.randomUUID()}`,
+          existing.id,
+          existing.status,
+          actorName,
+          cleanNotes ||
+            (decision === 'failed'
+              ? 'Delivery/counter check: UPI payment not received (marked failed; customer can retry)'
+              : 'Delivery/counter check: UPI payment not received yet (kept unpaid for retry)'),
+          nowIso
+        ),
+    ]);
+
+    await logAuditD1(db, staff, 'VERIFY_UPI_PAYMENT_NOT_RECEIVED', 'orders', existing.id, {
+      decision,
+      checkedBy: verifiedByIdentity,
+      notes: cleanNotes,
+    });
+  }
 
   const [updatedOrder, updatedInvoiceRow] = await Promise.all([
     getOrderByIdD1(db, existing.id),

@@ -29,13 +29,16 @@ import { api, ApiClientError } from '../services/api';
 import { offlineCache } from '../services/offlineCache';
 import { Invoice, Order, OrderStatus } from '../types';
 import { RejectOrderModal } from '../components/orders/RejectOrderModal';
+import { UpiVerificationPanel } from '../components/orders/UpiVerificationPanel';
 import { BrandLogo } from '../components/common/BrandLogo';
 import {
   formatClockTime,
   formatCutLabel,
+  getEffectivePaymentVerificationStatus,
   getNextActionForOrder,
   getOrderStatusMeta,
   getPaymentBadgeMeta,
+  isUpiOrder,
 } from '../utils/orderUi';
 
 export const OrderDetailPage: React.FC = () => {
@@ -176,6 +179,20 @@ export const OrderDetailPage: React.FC = () => {
 
   const handleAdvanceStatus = (nextStatus: OrderStatus) => {
     if (!order || isOffline || isBusy) return;
+    if (
+      nextStatus === 'COMPLETED' &&
+      isUpiOrder(order) &&
+      getEffectivePaymentVerificationStatus(order) !== 'paid' &&
+      order.paymentStatus !== 'PAID'
+    ) {
+      addToast(
+        'warning',
+        'Verify UPI Payment First',
+        'முதலில் UPI பணத்தை சரிபார்க்கவும்',
+        'Verify actual bank/UPI credit before marking delivery completed.'
+      );
+      return;
+    }
 
     const run = async () => {
       setIsBusy(true);
@@ -255,6 +272,63 @@ export const OrderDetailPage: React.FC = () => {
     }
   };
 
+  const handleVerifyUpiPayment = (
+    targetOrder: Order,
+    decision: 'paid' | 'unpaid' | 'failed',
+    options?: { paymentReference?: string; notes?: string }
+  ) => {
+    if (isOffline || isBusy) return;
+    const isMarkingPaid = decision === 'paid';
+    showConfirmDialog({
+      titleEn: isMarkingPaid
+        ? `Confirm UPI Payment Received (${targetOrder.orderNumber})?`
+        : decision === 'failed'
+        ? `Mark UPI Payment Failed (${targetOrder.orderNumber})?`
+        : `Keep UPI Order Unpaid (${targetOrder.orderNumber})?`,
+      titleTa: isMarkingPaid
+        ? `UPI பணவரவை உறுதி செய்யவா (${targetOrder.orderNumber})?`
+        : `UPI பணம் வரவில்லை எனப் பதியவா?`,
+      messageEn: isMarkingPaid
+        ? `Verify you see ₹${targetOrder.finalTotal.toFixed(2)} credited to 8838868286@okbizaxis before confirming.`
+        : 'Customer will be able to retry UPI payment, and delivery cannot be marked complete until payment is verified.',
+      messageTa: isMarkingPaid
+        ? `₹${targetOrder.finalTotal.toFixed(2)} தொகை 8838868286@okbizaxis கணக்கில் வரவு வைக்கப்பட்டுள்ளதா எனச் சரிபார்க்கவும்.`
+        : 'வாடிக்கையாளர் மீண்டும் UPI மூலம் பணம் செலுத்தலாம்.',
+      confirmLabelEn: isMarkingPaid
+        ? 'Confirm Payment Received'
+        : decision === 'failed'
+        ? 'Mark Failed'
+        : 'Keep Unpaid',
+      confirmLabelTa: isMarkingPaid ? 'பணம் பெற்றதை உறுதி செய்' : 'உறுதி செய்',
+      isDestructive: !isMarkingPaid,
+      onConfirm: async () => {
+        setIsBusy(true);
+        try {
+          const res = await api.verifyUpiPayment(targetOrder.id, {
+            decision,
+            paymentReference: options?.paymentReference,
+            notes: options?.notes,
+          });
+          setOrder(res.order);
+          applyOrderUpdate(res.order);
+          addToast(
+            isMarkingPaid ? 'success' : 'warning',
+            isMarkingPaid ? 'UPI Payment Verified' : 'UPI Verification Updated',
+            isMarkingPaid ? 'UPI பணம் உறுதிசெய்யப்பட்டது' : 'UPI நிலை புதுப்பிக்கப்பட்டது',
+            isMarkingPaid
+              ? `Payment marked paid for ${targetOrder.orderNumber}.`
+              : `Order ${targetOrder.orderNumber} remains ${decision} for retry.`
+          );
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Unable to update payment verification';
+          addToast('error', 'Verification Failed', 'சரிபார்ப்பு தோல்வி', msg, msg);
+        } finally {
+          setIsBusy(false);
+        }
+      },
+    });
+  };
+
   const handleOpenInvoice = async () => {
     if (!order || !order.invoiceId || isOffline || loadingInvoice) return;
     setLoadingInvoice(true);
@@ -299,9 +373,15 @@ export const OrderDetailPage: React.FC = () => {
   }
 
   const statusMeta = getOrderStatusMeta(order.status);
-  const paymentMeta = getPaymentBadgeMeta(order.paymentStatus, order.paymentMethod);
+  const paymentMeta = getPaymentBadgeMeta(
+    order.paymentStatus,
+    order.paymentMethod,
+    order.paymentVerificationStatus
+  );
   const nextAction = getNextActionForOrder(order);
+  const isUpiPayment = isUpiOrder(order);
   const canRecordPayment =
+    !isUpiPayment &&
     order.paymentStatus !== 'PAID' &&
     order.status !== 'PENDING' &&
     order.status !== 'REJECTED' &&
@@ -618,19 +698,28 @@ export const OrderDetailPage: React.FC = () => {
               </div>
             )}
 
-            {canRecordPayment && (
-              <button
-                type="button"
-                disabled={isOffline || isBusy}
-                onClick={() => {
-                  setCollectedAmount(order.finalTotal);
-                  setShowPaymentModal(true);
-                }}
-                className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-raakky-green hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition"
-              >
-                <IndianRupee className="w-4 h-4" />
-                <span>{t.recordPayment}</span>
-              </button>
+            {isUpiPayment ? (
+              <UpiVerificationPanel
+                order={order}
+                isOffline={isOffline}
+                isBusy={isBusy}
+                onVerifyPayment={handleVerifyUpiPayment}
+              />
+            ) : (
+              canRecordPayment && (
+                <button
+                  type="button"
+                  disabled={isOffline || isBusy}
+                  onClick={() => {
+                    setCollectedAmount(order.finalTotal);
+                    setShowPaymentModal(true);
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-raakky-green hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition"
+                >
+                  <IndianRupee className="w-4 h-4" />
+                  <span>{t.recordPayment}</span>
+                </button>
+              )
             )}
           </div>
 
@@ -665,19 +754,26 @@ export const OrderDetailPage: React.FC = () => {
               )}
 
               {nextAction && (
-                <button
-                  type="button"
-                  disabled={isOffline || isBusy}
-                  onClick={() => handleAdvanceStatus(nextAction.nextStatus)}
-                  className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-45 text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition"
-                >
-                  {isBusy ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <ArrowRight className="w-4 h-4" />
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={isOffline || isBusy || Boolean(nextAction.blockedReasonEn)}
+                    onClick={() => handleAdvanceStatus(nextAction.nextStatus)}
+                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition"
+                  >
+                    {isBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ArrowRight className="w-4 h-4" />
+                    )}
+                    <span>{language === 'ta' ? nextAction.labelTa : nextAction.labelEn}</span>
+                  </button>
+                  {nextAction.blockedReasonEn && (
+                    <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                      {language === 'ta' ? nextAction.blockedReasonTa : nextAction.blockedReasonEn}
+                    </p>
                   )}
-                  <span>{language === 'ta' ? nextAction.labelTa : nextAction.labelEn}</span>
-                </button>
+                </div>
               )}
 
               {canCancelActive && (
@@ -777,16 +873,25 @@ export const OrderDetailPage: React.FC = () => {
             {nextAction && (
               <button
                 type="button"
-                disabled={isOffline || isBusy}
+                disabled={isOffline || isBusy || Boolean(nextAction.blockedReasonEn)}
                 onClick={() => handleAdvanceStatus(nextAction.nextStatus)}
-                className="min-h-[48px] flex-1 px-4 py-2 rounded-xl bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-45 text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm"
+                className="min-h-[48px] flex-1 px-4 py-2 rounded-xl bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm"
+                title={nextAction.blockedReasonEn || nextAction.labelEn}
               >
                 {isBusy ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <ArrowRight className="w-4 h-4" />
                 )}
-                <span>{language === 'ta' ? nextAction.labelTa : nextAction.labelEn}</span>
+                <span>
+                  {nextAction.blockedReasonEn
+                    ? language === 'ta'
+                      ? 'UPI சரிபார் முதலில்'
+                      : 'Verify UPI First'
+                    : language === 'ta'
+                    ? nextAction.labelTa
+                    : nextAction.labelEn}
+                </span>
               </button>
             )}
           </div>

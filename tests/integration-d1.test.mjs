@@ -622,6 +622,116 @@ test('Price management validates prices, blocks unauthorized/staff edits, preven
   assert.strictEqual(matchedNew.variants[1].price, 185);
 });
 
+// ----------------------------------------------------------------
+// 6. DYNAMIC UPI PAYMENT VERIFICATION & DELIVERY COMPLETION GUARD
+// ----------------------------------------------------------------
+test('UPI orders enforce verification_pending -> paid transition, record verifier ID/timestamp, and block unpaid delivery completion', async () => {
+  const { d1, sqlite } = createTestD1Database();
+  const seeded = await seedAppBOrder(sqlite, {
+    orderId: 'ord_upi_test_1',
+    orderNumber: 'RK-ORD-2026-0991',
+  });
+
+  // Update seeded order to UPI_QR in verification_pending state as submitted by App B
+  sqlite
+    .prepare(
+      `UPDATE orders
+       SET payment_method = 'UPI_QR',
+           payment_status = 'PENDING',
+           payment_verification_status = 'verification_pending',
+           payment_reference = 'RK-ORD-2026-0991',
+           payment_initiated_at = CURRENT_TIMESTAMP,
+           payment_confirmation_requested_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .run(seeded.orderId);
+
+  const loginRes = await apiCall(d1, '/api/admin/auth/login', {
+    method: 'POST',
+    deviceId: 'dev_delivery_1',
+    operatorLabel: 'Rider Phone',
+    body: { username: 'raakky', password: 'raakky2026', deviceId: 'dev_delivery_1', deviceLabel: 'Rider Phone' },
+  });
+  assert.strictEqual(loginRes.status, 200);
+  const token = loginRes.data.token;
+
+  // Accept -> Preparing -> Out for Delivery
+  assert.strictEqual(
+    (await apiCall(d1, `/api/admin/orders/${seeded.orderId}/accept`, { method: 'POST', token })).status,
+    200
+  );
+  assert.strictEqual(
+    (
+      await apiCall(d1, `/api/admin/orders/${seeded.orderId}/status`, {
+        method: 'POST',
+        token,
+        body: { newStatus: 'PREPARING' },
+      })
+    ).status,
+    200
+  );
+  assert.strictEqual(
+    (
+      await apiCall(d1, `/api/admin/orders/${seeded.orderId}/status`, {
+        method: 'POST',
+        token,
+        body: { newStatus: 'OUT_FOR_DELIVERY' },
+      })
+    ).status,
+    200
+  );
+
+  // Unpaid UPI order CANNOT be marked COMPLETED -> 409 UPI_PAYMENT_NOT_VERIFIED
+  const blockedComplete = await apiCall(d1, `/api/admin/orders/${seeded.orderId}/status`, {
+    method: 'POST',
+    token,
+    body: { newStatus: 'COMPLETED' },
+  });
+  assert.strictEqual(blockedComplete.status, 409);
+  assert.strictEqual(blockedComplete.data.code, 'UPI_PAYMENT_NOT_VERIFIED');
+
+  // Payment Not Received -> can keep unpaid for retry
+  const keepUnpaid = await apiCall(d1, `/api/admin/orders/${seeded.orderId}/verify-payment`, {
+    method: 'POST',
+    token,
+    body: { decision: 'unpaid', notes: 'Waiting for customer bank transfer' },
+  });
+  assert.strictEqual(keepUnpaid.status, 200);
+  assert.strictEqual(keepUnpaid.data.order.paymentVerificationStatus, 'unpaid');
+  assert.strictEqual(keepUnpaid.data.order.paymentStatus, 'PENDING');
+
+  // Unauthorized verify call -> 401
+  const unauthVerify = await apiCall(d1, `/api/admin/orders/${seeded.orderId}/verify-payment`, {
+    method: 'POST',
+    body: { decision: 'paid' },
+  });
+  assert.strictEqual(unauthVerify.status, 401);
+
+  // Delivery confirms incoming UPI credit -> marks paid & records verifier + timestamp
+  const paidRes = await apiCall(d1, `/api/admin/orders/${seeded.orderId}/verify-payment`, {
+    method: 'POST',
+    token,
+    operatorLabel: 'Rider Phone',
+    body: { decision: 'paid', paymentReference: '411223344556' },
+  });
+  assert.strictEqual(paidRes.status, 200);
+  assert.strictEqual(paidRes.data.order.paymentVerificationStatus, 'paid');
+  assert.strictEqual(paidRes.data.order.paymentStatus, 'PAID');
+  assert.ok(paidRes.data.order.paymentVerifiedAt);
+  assert.ok(String(paidRes.data.order.paymentVerifiedBy).includes('stf_shop_shared'));
+  assert.strictEqual(paidRes.data.order.paymentReference, '411223344556');
+  assert.strictEqual(paidRes.data.invoice.paymentStatus, 'PAID');
+
+  // Now delivery completion succeeds cleanly
+  const completeOk = await apiCall(d1, `/api/admin/orders/${seeded.orderId}/status`, {
+    method: 'POST',
+    token,
+    body: { newStatus: 'COMPLETED' },
+  });
+  assert.strictEqual(completeOk.status, 200);
+  assert.strictEqual(completeOk.data.order.status, 'COMPLETED');
+});
+
 let passed = 0;
 let failed = 0;
 

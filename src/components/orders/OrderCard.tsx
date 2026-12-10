@@ -46,7 +46,11 @@ export const OrderCard: React.FC<OrderCardProps> = ({
   const navigate = useNavigate();
 
   const statusMeta = getOrderStatusMeta(order.status);
-  const paymentMeta = getPaymentBadgeMeta(order.paymentStatus, order.paymentMethod);
+  const paymentMeta = getPaymentBadgeMeta(
+    order.paymentStatus,
+    order.paymentMethod,
+    order.paymentVerificationStatus
+  );
   const nextAction = getNextActionForOrder(order);
   const isBusy = busyOrderId === order.id;
   const isNew = order.status === 'PENDING';
@@ -199,10 +203,14 @@ export const OrderCard: React.FC<OrderCardProps> = ({
         {!isNew && nextAction && onAdvanceStatus && (
           <button
             type="button"
-            disabled={isOffline || isBusy}
+            disabled={isOffline || isBusy || Boolean(nextAction.blockedReasonEn)}
             onClick={() => onAdvanceStatus(order, nextAction.nextStatus)}
             className="min-h-[44px] flex-1 px-4 py-2 rounded-xl bg-raakky-red hover:bg-raakky-red-dark disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition active:scale-98"
-            title={isOffline ? t.offlineActionDisabled : nextAction.labelEn}
+            title={
+              isOffline
+                ? t.offlineActionDisabled
+                : nextAction.blockedReasonEn || nextAction.labelEn
+            }
           >
             {isBusy ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -211,7 +219,15 @@ export const OrderCard: React.FC<OrderCardProps> = ({
             ) : (
               <ArrowRight className="w-4 h-4" />
             )}
-            <span>{language === 'ta' ? nextAction.labelTa : nextAction.labelEn}</span>
+            <span>
+              {nextAction.blockedReasonEn
+                ? language === 'ta'
+                  ? 'UPI சரிபார் முதலில்'
+                  : 'Verify UPI First'
+                : language === 'ta'
+                ? nextAction.labelTa
+                : nextAction.labelEn}
+            </span>
           </button>
         )}
       </div>
